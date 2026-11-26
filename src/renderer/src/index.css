@@ -1,0 +1,58 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  font-family:
+    "Segoe UI",
+    -apple-system,
+    BlinkMacSystemFont,
+    "Noto Sans Arabic",
+    "Tahoma",
+    "Helvetica Neue",
+    Arial,
+    sans-serif;
+}
+
+html,
+body {
+  margin: 0;
+  min-height: 100vh;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Native <select> & <option> contrast on Windows Chromium */
+select {
+  color: #18181b;
+  background-color: #ffffff;
+}
+
+select option {
+  color: #18181b;
+  background-color: #ffffff;
+}
+
+html.dark select {
+  color: #f4f4f5;
+  background-color: #18181b;
+}
+
+html.dark select option {
+  color: #f4f4f5;
+  background-color: #18181b;
+}
+
+/* Subtle crisp scrollbar */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.35);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.55);
+}

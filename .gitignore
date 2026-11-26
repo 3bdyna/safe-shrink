@@ -1,0 +1,14 @@
+node_modules/
+dist/
+dist-electron/
+out/
+release/
+resources/bin/*.exe
+*.exe
+*.zip
+*.db
+*.db-wal
+*.db-shm
+legacy/
+.env
+.env.*

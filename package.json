@@ -1,0 +1,66 @@
+{
+  "name": "safe-shrink",
+  "version": "1.2.0",
+  "private": true,
+  "description": "Zero-data-loss Windows video compressor with GPU acceleration, live savings estimates, SQLite history, and native Arabic/English UI.",
+  "main": "./out/main/index.js",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "typecheck": "tsc --noEmit",
+    "smoke": "electron-vite build && electron . --smoke-test",
+    "test:e2e": "node scripts/e2e-verify.mjs",
+    "icon:gen": "node scripts/generate-icon.mjs",
+    "dist:dir": "electron-builder --win dir",
+    "dist:share": "node scripts/zip-portable.mjs",
+    "shortcut": "node scripts/update-desktop-shortcut.mjs",
+    "ship": "npm run typecheck && npm run build && npm run icon:gen && npm run dist:dir && npm run shortcut"
+  },
+  "dependencies": {
+    "lucide-react": "^1.80.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/node": "^26.6.10",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.0",
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0",
+    "electron-vite": "^6.0.0",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.8"
+  },
+  "build": {
+    "appId": "com.safeshrink.app",
+    "productName": "SafeShrink",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "out/**/*",
+      "resources/icon.png",
+      "resources/icon.ico",
+      "!resources/bin/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "resources/bin",
+        "to": "bin",
+        "filter": [
+          "*.exe"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        "dir"
+      ],
+      "icon": "resources/icon.ico",
+      "signAndEditExecutable": false
+    }
+  }
+}
