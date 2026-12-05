@@ -12,3 +12,8 @@ resources/bin/*.exe
 legacy/
 .env
 .env.*
+*.key
+*.pem
+*secret*
+*passwords*
+deploy_config.json
