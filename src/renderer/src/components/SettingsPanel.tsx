@@ -11,6 +11,7 @@ import type {
 } from '../../../shared/types';
 import type { TranslationDictionary } from '../i18n';
 import { formatBytes } from '../utils/format';
+import { Ltr } from './Bidi';
 
 interface SettingsPanelProps {
   t: TranslationDictionary;
@@ -174,9 +175,11 @@ export function SettingsPanel({
           <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs dark:border-zinc-800 dark:bg-zinc-950/50">
             <div className="min-w-0 flex-1">
               <span className="text-slate-500 dark:text-zinc-400">{t.backupLocationLabel}: </span>
-              <span className="font-mono font-medium">
-                <bdi>{settings.backupFolderPath ?? t.backupDefaultPath}</bdi>
-              </span>
+              {settings.backupFolderPath ? (
+                <Ltr className="font-mono font-medium">{settings.backupFolderPath}</Ltr>
+              ) : (
+                <span className="font-medium">{t.backupDefaultPath}</span>
+              )}
             </div>
             <div className="flex shrink-0 items-center gap-2">
               <button
@@ -216,9 +219,9 @@ export function SettingsPanel({
             >
               <div className="flex items-center justify-between font-medium">
                 <span>{t.minSavingsLabel}</span>
-                <span className="font-mono text-teal-700 dark:text-teal-400">
+                <Ltr className="font-mono text-teal-700 dark:text-teal-400">
                   {settings.minSavingsPercent}%
-                </span>
+                </Ltr>
               </div>
               <input
                 type="range"
@@ -306,7 +309,8 @@ export function SettingsPanel({
             <p className="mt-0.5 text-xs text-slate-500 dark:text-zinc-400">
               {appInfo?.legacyCompletedPath ? (
                 <>
-                  {t.legacyDetected} <bdi>{appInfo.legacyCompletedPath}</bdi>
+                  {t.legacyDetected}{' '}
+                  <Ltr className="font-mono">{appInfo.legacyCompletedPath}</Ltr>
                 </>
               ) : (
                 t.legacyNotDetected
@@ -343,7 +347,10 @@ export function SettingsPanel({
           </p>
         )}
         {legacyError && (
-          <p className="mt-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300">
+          <p
+            dir="auto"
+            className="mt-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300"
+          >
             {legacyError}
           </p>
         )}
@@ -373,23 +380,30 @@ export function SettingsPanel({
               <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-zinc-800 dark:bg-zinc-950/50">
                 <dt className="text-slate-500 dark:text-zinc-400">{t.cpuLabel}</dt>
                 <dd className="mt-1 font-medium">
-                  <bdi>
-                    {hardware.cpuModel} ({hardware.physicalCores}C / {hardware.logicalCores}T)
-                  </bdi>
+                  <Ltr>{hardware.cpuModel}</Ltr>{' '}
+                  <span className="text-slate-500 dark:text-zinc-400">
+                    (
+                    {t.coresThreadsFmt
+                      .replace('{cores}', String(hardware.physicalCores))
+                      .replace('{threads}', String(hardware.logicalCores))}
+                    )
+                  </span>
                 </dd>
               </div>
               <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-zinc-800 dark:bg-zinc-950/50">
                 <dt className="text-slate-500 dark:text-zinc-400">{t.gpuLabel}</dt>
                 <dd className="mt-1 font-medium">
-                  <bdi>
-                    {hardware.gpus.length > 0 ? hardware.gpus.join(' · ') : t.unavailable}
-                  </bdi>
+                  {hardware.gpus.length > 0 ? (
+                    <Ltr>{hardware.gpus.join(' · ')}</Ltr>
+                  ) : (
+                    t.unavailable
+                  )}
                 </dd>
               </div>
               <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-zinc-800 dark:bg-zinc-950/50">
                 <dt className="text-slate-500 dark:text-zinc-400">{t.ramLabel}</dt>
                 <dd className="mt-1 font-medium">
-                  <bdi>{formatBytes(hardware.totalRamBytes)}</bdi>
+                  <Ltr>{formatBytes(hardware.totalRamBytes)}</Ltr>
                 </dd>
               </div>
             </dl>
@@ -414,7 +428,7 @@ export function SettingsPanel({
                     ) : (
                       <XCircle className="h-3.5 w-3.5" />
                     )}
-                    <span className="font-mono font-medium">{enc.id}</span>
+                    <Ltr className="font-mono font-medium">{enc.id}</Ltr>
                     <span className="text-[10px] opacity-80">
                       ({enc.available ? t.available : t.unavailable})
                     </span>

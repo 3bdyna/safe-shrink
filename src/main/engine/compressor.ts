@@ -4,7 +4,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { getEffectiveMinSavingsPercent } from '../../shared/presets';
+import {
+  buildHardwareSignature,
+  getEffectiveMinSavingsPercent,
+  getEffectiveQualityValue,
+  isGpuEncoder,
+  selectEncoderForSettings
+} from '../../shared/presets';
 import type {
   AppSettings,
   BackupStats,
@@ -18,6 +24,7 @@ import type {
 } from '../../shared/types';
 import { SafeShrinkDatabase, normalizeMediaPath } from '../db/database';
 import { getBinaryPaths } from '../ffmpeg/binaries';
+import { estimateFileCompression } from '../scanner/estimator';
 import { buildFfmpegArgs } from './ffmpegArgs';
 import { verifyEncodedOutput } from './verifier';
 
@@ -50,13 +57,18 @@ function deleteFileSyncBestEffort(filePath: string): void {
   }
 }
 
+const TRANSIENT_RENAME_CODES = new Set(['EBUSY', 'EPERM', 'EACCES', 'EAGAIN', 'UNKNOWN']);
+
 async function renameWithRetry(src: string, dest: string, retries = 10): Promise<void> {
   for (let i = 0; i < retries; i++) {
     try {
       fs.renameSync(src, dest);
       return;
     } catch (err) {
-      if (i === retries - 1) throw err;
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (i === retries - 1 || (code && !TRANSIENT_RENAME_CODES.has(code))) {
+        throw err;
+      }
       await sleep(Math.min(500, 100 + i * 50));
     }
   }
@@ -94,6 +106,180 @@ function getUniqueBackupPath(backupRoot: string, relativePath: string): string {
   }
 }
 
+interface TimestampWorkerRequest {
+  payload: string;
+  resolve: () => void;
+}
+
+class WindowsTimestampWorker {
+  private child: ChildProcess | null = null;
+  private queue: TimestampWorkerRequest[] = [];
+  private active: TimestampWorkerRequest | null = null;
+  private activeTimer: NodeJS.Timeout | null = null;
+  private idleTimer: NodeJS.Timeout | null = null;
+  private stdoutBuf = '';
+
+  private ensureProcess(): ChildProcess | null {
+    if (this.child && !this.child.killed && this.child.exitCode === null) {
+      return this.child;
+    }
+    const script = `
+[Console]::InputEncoding = [System.Text.Encoding]::UTF8
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+  if ($line -eq '__EXIT__') { break }
+  try {
+    $req = $line | ConvertFrom-Json
+    if ($req.path -and (Test-Path -LiteralPath $req.path)) {
+      (Get-Item -LiteralPath $req.path -Force).CreationTimeUtc = [DateTimeOffset]::Parse($req.iso).UtcDateTime
+    }
+  } catch {}
+  [Console]::Out.WriteLine('OK')
+}
+`.trim();
+
+    try {
+      const child = spawn(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', script],
+        { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] }
+      );
+      this.child = child;
+      this.stdoutBuf = '';
+
+      child.stdout?.on('data', (chunk: Buffer) => {
+        this.stdoutBuf += chunk.toString('utf8');
+        const lines = this.stdoutBuf.split(/\r?\n/);
+        this.stdoutBuf = lines.pop() ?? '';
+        for (const line of lines) {
+          if (line.trim() === 'OK' && this.active) {
+            if (this.activeTimer) clearTimeout(this.activeTimer);
+            this.activeTimer = null;
+            const done = this.active;
+            this.active = null;
+            done.resolve();
+            this.pump();
+          }
+        }
+      });
+
+      const handleExit = (): void => {
+        if (this.child === child) {
+          this.child = null;
+        }
+        if (this.activeTimer) {
+          clearTimeout(this.activeTimer);
+          this.activeTimer = null;
+        }
+        if (this.active) {
+          const done = this.active;
+          this.active = null;
+          done.resolve();
+        }
+        while (this.queue.length > 0) {
+          this.queue.shift()?.resolve();
+        }
+      };
+
+      child.on('close', handleExit);
+      child.on('error', handleExit);
+      return child;
+    } catch {
+      return null;
+    }
+  }
+
+  private scheduleIdleShutdown(): void {
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => {
+      if (!this.active && this.queue.length === 0) {
+        this.shutdown();
+      }
+    }, 15000);
+    this.idleTimer.unref?.();
+  }
+
+  private pump(): void {
+    if (this.active) return;
+    const next = this.queue.shift();
+    if (!next) {
+      this.scheduleIdleShutdown();
+      return;
+    }
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+    const child = this.ensureProcess();
+    if (!child || !child.stdin || child.stdin.destroyed) {
+      next.resolve();
+      this.pump();
+      return;
+    }
+
+    this.active = next;
+    this.activeTimer = setTimeout(() => {
+      if (this.active === next) {
+        this.active = null;
+        this.shutdown();
+        next.resolve();
+      }
+    }, 3500);
+
+    try {
+      child.stdin.write(`${next.payload}\n`, 'utf8');
+    } catch {
+      if (this.activeTimer) clearTimeout(this.activeTimer);
+      this.activeTimer = null;
+      this.active = null;
+      next.resolve();
+      this.pump();
+    }
+  }
+
+  setCreationTime(targetPath: string, iso: string): Promise<void> {
+    return new Promise((resolve) => {
+      this.queue.push({
+        payload: JSON.stringify({ path: targetPath, iso }),
+        resolve
+      });
+      this.pump();
+    });
+  }
+
+  shutdown(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+    if (this.activeTimer) {
+      clearTimeout(this.activeTimer);
+      this.activeTimer = null;
+    }
+    const child = this.child;
+    this.child = null;
+    if (child) {
+      try {
+        child.stdin?.write('__EXIT__\n');
+        child.stdin?.end();
+      } catch {
+        // ignore
+      }
+      try {
+        child.kill();
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+const windowsTimestampWorker = new WindowsTimestampWorker();
+
+export function shutdownTimestampHelper(): void {
+  windowsTimestampWorker.shutdown();
+}
+
 export async function restoreCreationTimeWindows(
   targetPath: string,
   birthtimeMs: number
@@ -102,40 +288,8 @@ export async function restoreCreationTimeWindows(
     return;
   }
   const iso = new Date(birthtimeMs).toISOString();
-  const script = `
-[Console]::InputEncoding = [System.Text.Encoding]::UTF8
-$p = [Console]::In.ReadLine()
-if ($p -and (Test-Path -LiteralPath $p)) {
-  (Get-Item -LiteralPath $p).CreationTimeUtc = [DateTimeOffset]::Parse('${iso}').UtcDateTime
-}
-`.trim();
-
   try {
-    await new Promise<void>((resolve) => {
-      const child = spawn(
-        'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-Command', script],
-        { windowsHide: true }
-      );
-      const timer = setTimeout(() => {
-        try {
-          child.kill();
-        } catch {
-          // ignore
-        }
-        resolve();
-      }, 3000);
-      child.on('close', () => {
-        clearTimeout(timer);
-        resolve();
-      });
-      child.on('error', () => {
-        clearTimeout(timer);
-        resolve();
-      });
-      child.stdin.write(`${targetPath}\n`, 'utf8');
-      child.stdin.end();
-    });
+    await windowsTimestampWorker.setCreationTime(targetPath, iso);
   } catch {
     // Non-fatal
   }
@@ -170,6 +324,9 @@ export function checkSufficientDiskSpace(
     const checkTarget = fs.existsSync(targetDir)
       ? targetDir
       : path.parse(path.resolve(targetDir)).root || targetDir;
+    if (!fs.existsSync(checkTarget)) {
+      return { ok: false, freeBytes: 0, requiredBytes };
+    }
     const stat = fs.statfsSync(checkTarget);
     const freeBytes = Number(stat.bavail) * Number(stat.bsize);
     return {
@@ -177,7 +334,11 @@ export function checkSufficientDiskSpace(
       freeBytes,
       requiredBytes
     };
-  } catch {
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === 'ENOENT' || code === 'ENODEV' || code === 'EIO') {
+      return { ok: false, freeBytes: 0, requiredBytes };
+    }
     return { ok: true, freeBytes: 0, requiredBytes };
   }
 }
@@ -197,6 +358,11 @@ export async function transferBackupAsync(
       throw new Error(
         `Backup size mismatch (${destStat.size} bytes vs ${srcStat.size} bytes)`
       );
+    }
+    try {
+      await fs.promises.utimes(backupTmpPath, srcStat.atime, srcStat.mtime);
+    } catch {
+      // non-fatal
     }
     await renameWithRetry(backupTmpPath, backupPath);
     await fs.promises.unlink(stagingPath);
@@ -246,6 +412,7 @@ export class CompressionEngine {
     skippedCount: 0,
     savedBytesSoFar: 0,
     originalBytesProcessed: 0,
+    currentFileEtaSec: null,
     rollingEtaSec: null,
     elapsedSec: 0,
     pendingBackups: 0,
@@ -276,7 +443,7 @@ export class CompressionEngine {
   }
 
   isRunning(): boolean {
-    return this.running;
+    return this.running || this.pendingBackupCount > 0;
   }
 
   getState(): CompressionProgressEvent {
@@ -324,15 +491,37 @@ export class CompressionEngine {
     });
   }
 
-  private enqueueCrossDriveBackup(stagingPath: string, backupPath: string): void {
+  private enqueueCrossDriveBackup(
+    stagingPath: string,
+    backupPath: string,
+    db: SafeShrinkDatabase,
+    recordId: number,
+    fileName: string,
+    sizeBefore: number
+  ): void {
     this.pendingBackupCount += 1;
     this.emit({ pendingBackups: this.pendingBackupCount });
 
     this.backupQueue.push(async () => {
       try {
         await transferBackupAsync(stagingPath, backupPath);
-      } catch {
-        // Safeguard: stagingPath remains intact on source drive if copy fails
+      } catch (err) {
+        const msg = `Cross-drive backup failed (${err instanceof Error ? err.message : String(err)}); original kept safely at ${path.basename(stagingPath)}`;
+        try {
+          db.updateFileRecordBackupFailure(recordId, msg);
+        } catch {
+          // ignore if DB already closing
+        }
+        this.emit({
+          lastEvent: {
+            timestamp: new Date().toISOString(),
+            filePath: stagingPath,
+            fileName,
+            status: 'REPLACED',
+            sizeBefore,
+            message: msg
+          }
+        });
       } finally {
         this.pendingBackupCount = Math.max(0, this.pendingBackupCount - 1);
         this.emit({ pendingBackups: this.pendingBackupCount });
@@ -366,7 +555,11 @@ export class CompressionEngine {
   stopAfterCurrent(): void {
     if (!this.running) return;
     this.stopAfterCurrentRequested = true;
-    this.emit({ state: 'stopping_after_current' });
+    const nextEta =
+      this.state.currentFileEtaSec !== undefined && this.state.currentFileEtaSec !== null
+        ? this.state.currentFileEtaSec
+        : this.state.rollingEtaSec;
+    this.emit({ state: 'stopping_after_current', rollingEtaSec: nextEta });
   }
 
   skipCurrent(): void {
@@ -386,8 +579,9 @@ export class CompressionEngine {
     if (this.activeChild?.pid) {
       killProcessTree(this.activeChild.pid);
     }
-    if (this.activeTmpPath) {
-      await deleteFileWithRetry(this.activeTmpPath, 6, 100);
+    const tmpToClean = this.activeTmpPath;
+    if (tmpToClean) {
+      await deleteFileWithRetry(tmpToClean, 6, 100);
     }
   }
 
@@ -401,6 +595,7 @@ export class CompressionEngine {
       deleteFileSyncBestEffort(this.activeTmpPath);
       this.activeTmpPath = null;
     }
+    shutdownTimestampHelper();
     this.releasePowerBlocker();
   }
 
@@ -468,11 +663,69 @@ export class CompressionEngine {
     });
 
     const batchStartMs = Date.now();
-    const totalMediaDurationSec = queuedItems.reduce(
-      (sum, item) => sum + (item.probe?.durationSec ?? 0),
-      0
+    const hwSignature = buildHardwareSignature(params.hardware);
+
+    // Pre-calculate per-file work weights (encode seconds + overhead seconds)
+    const estEncodeSecs: number[] = [];
+    const estOverheadSecs: number[] = [];
+    for (const qItem of queuedItems) {
+      const est =
+        qItem.estimate && qItem.estimate.estimatedEncodeSec !== undefined
+          ? qItem.estimate
+          : estimateFileCompression(
+              qItem.sizeBytes,
+              qItem.probe!,
+              this.activeSettings,
+              params.hardware
+            );
+      estEncodeSecs.push(Math.max(0.5, est.estimatedEncodeSec ?? Math.max(0.5, est.estimatedDurationSec - 1)));
+      estOverheadSecs.push(Math.max(0.3, est.estimatedOverheadSec ?? 1.2));
+    }
+
+    const totalWorkSec = Math.max(
+      1,
+      estEncodeSecs.reduce((acc, v, idx) => acc + v + estOverheadSecs[idx], 0)
     );
-    let completedMediaDurationSec = 0;
+    let completedWorkSec = 0;
+
+    // Empirical live calibration across completed files in this batch (never poisoned by skip/fail)
+    let batchRatioEma = 1.0;
+    let calibratedCompletions = 0;
+    let overheadEmaSec =
+      estOverheadSecs.reduce((a, b) => a + b, 0) / Math.max(1, estOverheadSecs.length);
+
+    let lastDisplayedRollingEta: number | null = Math.round(totalWorkSec);
+
+    const remainingWorkAfterIndex = (idx: number, liveRatio: number): number => {
+      if (this.stopAfterCurrentRequested) return 0;
+      let rem = 0;
+      for (let j = idx + 1; j < queuedItems.length; j++) {
+        rem += estEncodeSecs[j] * liveRatio + overheadEmaSec;
+      }
+      return rem;
+    };
+
+    const computeBatchPct = (activeIndex: number, activeFrac: number): number => {
+      const activeWork =
+        activeIndex >= 0 && activeIndex < queuedItems.length
+          ? (estEncodeSecs[activeIndex] + estOverheadSecs[activeIndex]) *
+            Math.max(0, Math.min(1, activeFrac))
+          : 0;
+      return Math.min(99.9, Math.round(((completedWorkSec + activeWork) / totalWorkSec) * 1000) / 10);
+    };
+
+    const smoothRollingEta = (rawSec: number, force = false): number => {
+      const clamped = Math.max(0, Math.round(rawSec));
+      if (force || lastDisplayedRollingEta === null) {
+        lastDisplayedRollingEta = clamped;
+        return clamped;
+      }
+      // Dampen sudden upward/downward jitter while staying responsive
+      const diff = clamped - lastDisplayedRollingEta;
+      const step = Math.abs(diff) <= 2 ? diff : Math.round(diff * 0.45);
+      lastDisplayedRollingEta = Math.max(0, lastDisplayedRollingEta + step);
+      return lastDisplayedRollingEta;
+    };
 
     if (this.activeSettings.preventSleep) {
       try {
@@ -499,7 +752,8 @@ export class CompressionEngine {
       skippedCount: 0,
       savedBytesSoFar: 0,
       originalBytesProcessed: 0,
-      rollingEtaSec: null,
+      currentFileEtaSec: Math.round(estEncodeSecs[0] + estOverheadSecs[0]),
+      rollingEtaSec: Math.round(totalWorkSec),
       elapsedSec: 0,
       pendingBackups: 0,
       errorMessage: undefined,
@@ -507,6 +761,33 @@ export class CompressionEngine {
       postJobCountdownSec: null,
       postJobAction: this.activeSettings.postJobAction
     });
+
+    // 1s heartbeat keeps elapsedSec & countdown smooth during lookahead / VERIFYING / backup drain
+    let lastTelemetryEmitMs = Date.now();
+    const heartbeatTimer = setInterval(() => {
+      if (!this.running) return;
+      const now = Date.now();
+      if (now - lastTelemetryEmitMs >= 950) {
+        const nextFileEta =
+          this.state.currentFileEtaSec !== undefined &&
+          this.state.currentFileEtaSec !== null &&
+          this.state.currentFileEtaSec > 1
+            ? this.state.currentFileEtaSec - 1
+            : this.state.currentFileEtaSec;
+        const nextBatchEta =
+          this.state.rollingEtaSec !== null && this.state.rollingEtaSec > 1
+            ? this.state.rollingEtaSec - 1
+            : this.state.rollingEtaSec;
+        if (nextBatchEta !== null) {
+          lastDisplayedRollingEta = nextBatchEta;
+        }
+        this.emit({
+          elapsedSec: Math.round((now - batchStartMs) / 1000),
+          currentFileEtaSec: nextFileEta,
+          rollingEtaSec: nextBatchEta
+        });
+      }
+    }, 1000);
 
     let replacedCount = 0;
     let keptOriginalCount = 0;
@@ -534,15 +815,78 @@ export class CompressionEngine {
         const liveSettings = this.activeSettings!;
         this.skipCurrentRequested = false;
 
+        // Re-stat source file in case it was moved/deleted/modified after scan
+        let liveSizeBytes = item.sizeBytes;
+        let liveMtimeMs = item.mtimeMs;
+        try {
+          const freshStat = fs.statSync(item.filePath);
+          if (freshStat.size <= 0) {
+            throw new Error('Source video is empty (0 bytes)');
+          }
+          liveSizeBytes = freshStat.size;
+          liveMtimeMs = freshStat.mtimeMs;
+        } catch (err) {
+          const missingReason = `Source file unavailable: ${err instanceof Error ? err.message : String(err)}`;
+          failedCount += 1;
+          completedFiles += 1;
+          completedWorkSec += estEncodeSecs[i] + estOverheadSecs[i];
+
+          params.db.insertFileRecord({
+            runId,
+            filePath: item.filePath,
+            fileSizeBefore: liveSizeBytes,
+            mtimeMs: liveMtimeMs,
+            status: 'FAILED_ENCODE',
+            codecBefore: srcProbe.codec,
+            width: srcProbe.width,
+            height: srcProbe.height,
+            sourceWidth: srcProbe.width,
+            sourceHeight: srcProbe.height,
+            durationSec: srcProbe.durationSec,
+            sourceFps: srcProbe.fps || 30,
+            qualityProfile: liveSettings.qualityProfile,
+            speedMode: liveSettings.speedMode,
+            disposalMode: liveSettings.disposalMode,
+            quietMode: liveSettings.quietMode,
+            hwSignature,
+            notes: missingReason
+          });
+
+          const remEta = smoothRollingEta(remainingWorkAfterIndex(i, batchRatioEma), true);
+          this.emit({
+            currentIndex: i + 1,
+            currentFilePath: item.filePath,
+            currentFileName: item.fileName,
+            failedCount,
+            completedFiles,
+            batchProgressPct: computeBatchPct(-1, 0),
+            currentFileEtaSec: 0,
+            rollingEtaSec: remEta,
+            elapsedSec: Math.round((Date.now() - batchStartMs) / 1000),
+            lastEvent: {
+              timestamp: new Date().toISOString(),
+              filePath: item.filePath,
+              fileName: item.fileName,
+              status: 'FAILED_ENCODE',
+              sizeBefore: liveSizeBytes,
+              message: missingReason
+            },
+            currentFileStatus: 'FAILED_ENCODE'
+          });
+          continue;
+        }
+
         const parsed = path.parse(item.filePath);
         const tmpPath = path.join(parsed.dir, `${parsed.name}.__vc_tmp.mp4`);
         const finalPath = path.join(parsed.dir, `${parsed.name}.mp4`);
 
-        // Pre-encode low disk space guard
-        const estSavedBytes = item.estimate?.estimatedSavedBytes ?? 0;
+        // Pre-encode low disk space guard using realistic predictedOutputBytes
+        const predictedOut =
+          item.estimate?.predictedOutputBytes ??
+          Math.max(1024, liveSizeBytes - (item.estimate?.estimatedSavedBytes ?? 0));
         const requiredOutputBytes = Math.max(
           300 * 1024 * 1024,
-          Math.ceil((item.sizeBytes - estSavedBytes) * 1.25) + 150 * 1024 * 1024
+          Math.ceil(predictedOut * 1.25) + 150 * 1024 * 1024
         );
         let diskFailureReason: string | null = null;
         const outputDiskCheck = checkSufficientDiskSpace(parsed.dir, requiredOutputBytes);
@@ -560,7 +904,7 @@ export class CompressionEngine {
           if (srcRoot !== bakRoot) {
             const bakCheck = checkSufficientDiskSpace(
               customBackup,
-              item.sizeBytes + 150 * 1024 * 1024
+              liveSizeBytes + 150 * 1024 * 1024
             );
             if (!bakCheck.ok) {
               const needMb = Math.ceil(bakCheck.requiredBytes / (1024 * 1024));
@@ -573,37 +917,46 @@ export class CompressionEngine {
         if (diskFailureReason) {
           failedCount += 1;
           completedFiles += 1;
-          completedMediaDurationSec += srcProbe.durationSec;
+          completedWorkSec += estEncodeSecs[i] + estOverheadSecs[i];
 
           params.db.insertFileRecord({
             runId,
             filePath: item.filePath,
-            fileSizeBefore: item.sizeBytes,
-            mtimeMs: item.mtimeMs,
+            fileSizeBefore: liveSizeBytes,
+            mtimeMs: liveMtimeMs,
             status: 'FAILED_ENCODE',
             codecBefore: srcProbe.codec,
             width: srcProbe.width,
             height: srcProbe.height,
+            sourceWidth: srcProbe.width,
+            sourceHeight: srcProbe.height,
             durationSec: srcProbe.durationSec,
+            sourceFps: srcProbe.fps || 30,
             qualityProfile: liveSettings.qualityProfile,
             speedMode: liveSettings.speedMode,
             disposalMode: liveSettings.disposalMode,
+            quietMode: liveSettings.quietMode,
+            hwSignature,
             notes: diskFailureReason
           });
 
+          const remEta = smoothRollingEta(remainingWorkAfterIndex(i, batchRatioEma), true);
           this.emit({
             currentIndex: i + 1,
             currentFilePath: item.filePath,
             currentFileName: item.fileName,
             failedCount,
             completedFiles,
-            batchProgressPct: Math.round((completedFiles / queuedItems.length) * 1000) / 10,
+            batchProgressPct: computeBatchPct(-1, 0),
+            currentFileEtaSec: 0,
+            rollingEtaSec: remEta,
+            elapsedSec: Math.round((Date.now() - batchStartMs) / 1000),
             lastEvent: {
               timestamp: new Date().toISOString(),
               filePath: item.filePath,
               fileName: item.fileName,
               status: 'FAILED_ENCODE',
-              sizeBefore: item.sizeBytes,
+              sizeBefore: liveSizeBytes,
               message: diskFailureReason
             },
             currentFileStatus: 'FAILED_ENCODE'
@@ -612,9 +965,17 @@ export class CompressionEngine {
         }
 
         this.activeTmpPath = tmpPath;
-
         deleteFileSyncBestEffort(tmpPath);
 
+        const priorFileEncodeSec = estEncodeSecs[i] * batchRatioEma;
+        const priorFileMediaRate = srcProbe.durationSec / Math.max(0.5, priorFileEncodeSec);
+        const initFileEta = Math.max(1, Math.round(priorFileEncodeSec + overheadEmaSec));
+        const initBatchEta = smoothRollingEta(
+          initFileEta + remainingWorkAfterIndex(i, batchRatioEma),
+          i === 0
+        );
+
+        lastTelemetryEmitMs = Date.now();
         this.emit({
           currentIndex: i + 1,
           currentFilePath: item.filePath,
@@ -623,15 +984,99 @@ export class CompressionEngine {
           currentFileProgressPct: 0,
           fps: 0,
           speedMultiplier: 0,
+          currentFileEtaSec: initFileEta,
+          rollingEtaSec: initBatchEta,
           elapsedSec: Math.round((Date.now() - batchStartMs) / 1000)
         });
 
-        const fileStartMs = Date.now();
-        const isGpuCandidate =
-          liveSettings.speedMode !== 'max_cpu' &&
-          params.hardware.availableEncoders.some(
-            (e) => e.endsWith('_nvenc') || e.endsWith('_qsv') || e.endsWith('_amf')
+        const selectedEncoder = selectEncoderForSettings(
+          liveSettings,
+          params.hardware.availableEncoders
+        );
+        const isGpuCandidate = isGpuEncoder(selectedEncoder);
+
+        let fileStartMs = Date.now();
+        let prevSampleMs = fileStartMs;
+        let prevOutTimeSec = 0;
+        let instRateEma: number | null = null;
+
+        const resetFileEtaTracker = (): void => {
+          fileStartMs = Date.now();
+          prevSampleMs = fileStartMs;
+          prevOutTimeSec = 0;
+          instRateEma = null;
+        };
+
+        const handleTelemetry = (outTimeSec: number, fps: number, speedMult: number): void => {
+          const now = Date.now();
+          lastTelemetryEmitMs = now;
+
+          const clampedOutTime = Math.min(srcProbe.durationSec, Math.max(0, outTimeSec));
+          const pct = Math.min(
+            99.5,
+            Math.max(0, (clampedOutTime / Math.max(0.1, srcProbe.durationSec)) * 100)
           );
+          const fileElapsedSec = (now - fileStartMs) / 1000;
+          const dt = (now - prevSampleMs) / 1000;
+          const dOut = clampedOutTime - prevOutTimeSec;
+
+          // Update instantaneous rate EMA (tau = 4s) after 1.2s warmup
+          if (dt >= 0.2 && dOut > 0 && fileElapsedSec >= 1.2) {
+            const instRate = dOut / dt;
+            if (Number.isFinite(instRate) && instRate > 0.02 && instRate < 500) {
+              if (instRateEma === null) {
+                instRateEma = instRate;
+              } else {
+                const alpha = 1 - Math.exp(-dt / 4.0);
+                instRateEma = instRateEma * (1 - alpha) + instRate * alpha;
+              }
+            }
+          }
+          if (dt >= 0.2) {
+            prevSampleMs = now;
+            prevOutTimeSec = clampedOutTime;
+          }
+
+          // Blend live rate (EMA + FFmpeg reported speedMult) smoothly with prior over first 6s
+          const measuredRate =
+            instRateEma !== null
+              ? instRateEma
+              : speedMult > 0.05
+                ? speedMult
+                : clampedOutTime > 0.5 && fileElapsedSec > 0.5
+                  ? clampedOutTime / fileElapsedSec
+                  : priorFileMediaRate;
+
+          const ramp = Math.min(1, Math.max(0, fileElapsedSec / 6.0));
+          const effRate = Math.max(0.05, priorFileMediaRate * (1 - ramp) + measuredRate * ramp);
+
+          const remainingMedia = Math.max(0, srcProbe.durationSec - clampedOutTime);
+          const remEncodeSec = remainingMedia / effRate;
+          const fileEtaSec = Math.max(0, Math.round(remEncodeSec + overheadEmaSec));
+
+          // Blend batch ratio with current file's observed ratio once stabilized
+          const liveFileRatio = Math.max(
+            0.2,
+            Math.min(5.0, (fileElapsedSec + remEncodeSec) / Math.max(0.5, estEncodeSecs[i]))
+          );
+          const liveWeight =
+            fileElapsedSec >= 4 ? (calibratedCompletions === 0 ? 0.65 : 0.25) : 0;
+          const effBatchRatio = batchRatioEma * (1 - liveWeight) + liveFileRatio * liveWeight;
+
+          const totalRemainingSec = fileEtaSec + remainingWorkAfterIndex(i, effBatchRatio);
+          const rollingEtaSec = smoothRollingEta(totalRemainingSec);
+          const batchProgressPct = computeBatchPct(i, pct / 100);
+
+          this.emit({
+            currentFileProgressPct: Math.round(pct * 10) / 10,
+            fps,
+            speedMultiplier: speedMult,
+            batchProgressPct,
+            currentFileEtaSec: fileEtaSec,
+            rollingEtaSec,
+            elapsedSec: Math.round((now - batchStartMs) / 1000)
+          });
+        };
 
         let encodeResult = await this.runSingleEncode({
           ffmpegPath: binaries.ffmpeg,
@@ -641,37 +1086,11 @@ export class CompressionEngine {
           settings: liveSettings,
           hardware: params.hardware,
           useHwDecode: isGpuCandidate,
-          onTelemetry: (outTimeSec, fps, speedMult) => {
-            const pct = Math.min(
-              99.5,
-              Math.max(0, (outTimeSec / Math.max(0.1, srcProbe.durationSec)) * 100)
-            );
-            const doneMediaSec = completedMediaDurationSec + outTimeSec;
-            const elapsedSec = (Date.now() - batchStartMs) / 1000;
-            let rollingEtaSec: number | null = null;
-            if (doneMediaSec > 1 && elapsedSec > 0.5) {
-              const rate = doneMediaSec / elapsedSec; // media sec per wall sec
-              const remainingMedia = Math.max(0, totalMediaDurationSec - doneMediaSec);
-              rollingEtaSec = Math.round(remainingMedia / Math.max(0.05, rate));
-            }
-            const batchProgressPct = Math.min(
-              99.9,
-              Math.round(
-                ((completedFiles + pct / 100) / queuedItems.length) * 1000
-              ) / 10
-            );
-            this.emit({
-              currentFileProgressPct: Math.round(pct * 10) / 10,
-              fps,
-              speedMultiplier: speedMult,
-              batchProgressPct,
-              rollingEtaSec,
-              elapsedSec: Math.round(elapsedSec)
-            });
-          }
+          compatibilityFallback: false,
+          onTelemetry: handleTelemetry
         });
 
-        // Hardware decode fallback -> retry once with CPU decode + GPU encode
+        // Hardware decode / feature fallback -> retry once with CPU decode + safe GPU flags
         if (
           !this.stopRequested &&
           !this.skipCurrentRequested &&
@@ -679,6 +1098,7 @@ export class CompressionEngine {
           encodeResult.exitCode !== 0
         ) {
           await deleteFileWithRetry(tmpPath, 5, 100);
+          resetFileEtaTracker();
           encodeResult = await this.runSingleEncode({
             ffmpegPath: binaries.ffmpeg,
             inputPath: item.filePath,
@@ -687,31 +1107,13 @@ export class CompressionEngine {
             settings: this.activeSettings!,
             hardware: params.hardware,
             useHwDecode: false,
-            onTelemetry: (outTimeSec, fps, speedMult) => {
-              const pct = Math.min(
-                99.5,
-                Math.max(0, (outTimeSec / Math.max(0.1, srcProbe.durationSec)) * 100)
-              );
-              const doneMediaSec = completedMediaDurationSec + outTimeSec;
-              const elapsedSec = (Date.now() - batchStartMs) / 1000;
-              let rollingEtaSec: number | null = null;
-              if (doneMediaSec > 1 && elapsedSec > 0.5) {
-                const rate = doneMediaSec / elapsedSec;
-                const remainingMedia = Math.max(0, totalMediaDurationSec - doneMediaSec);
-                rollingEtaSec = Math.round(remainingMedia / Math.max(0.05, rate));
-              }
-              this.emit({
-                currentFileProgressPct: Math.round(pct * 10) / 10,
-                fps,
-                speedMultiplier: speedMult,
-                elapsedSec: Math.round(elapsedSec),
-                rollingEtaSec
-              });
-            }
+            compatibilityFallback: true,
+            onTelemetry: handleTelemetry
           });
         }
 
         const encodeSec = Math.round(((Date.now() - fileStartMs) / 1000) * 10) / 10;
+        const qualityValue = getEffectiveQualityValue(liveSettings, encodeResult.encoder as never);
 
         if (this.stopRequested || this.skipCurrentRequested) {
           await deleteFileWithRetry(tmpPath, 6, 100);
@@ -725,38 +1127,52 @@ export class CompressionEngine {
           params.db.insertFileRecord({
             runId,
             filePath: item.filePath,
-            fileSizeBefore: item.sizeBytes,
-            mtimeMs: item.mtimeMs,
+            fileSizeBefore: liveSizeBytes,
+            mtimeMs: liveMtimeMs,
             status,
             codecBefore: srcProbe.codec,
             width: srcProbe.width,
             height: srcProbe.height,
+            sourceWidth: srcProbe.width,
+            sourceHeight: srcProbe.height,
             durationSec: srcProbe.durationSec,
+            sourceFps: srcProbe.fps || 30,
             encodeSec,
             encoderUsed: encodeResult.encoder,
             qualityProfile: liveSettings.qualityProfile,
+            qualityValue,
             speedMode: liveSettings.speedMode,
             disposalMode: liveSettings.disposalMode,
+            quietMode: liveSettings.quietMode,
+            audioBitrateBps: srcProbe.audioBitrateBps ?? null,
+            hwSignature,
             notes: msg
           });
 
           if (this.skipCurrentRequested) {
             skippedCount += 1;
             completedFiles += 1;
-            completedMediaDurationSec += srcProbe.durationSec;
+            completedWorkSec += estEncodeSecs[i] + estOverheadSecs[i];
           }
 
+          const remEta = this.stopRequested
+            ? 0
+            : smoothRollingEta(remainingWorkAfterIndex(i, batchRatioEma), true);
           const entry: RunLogEntry = {
             timestamp: new Date().toISOString(),
             filePath: item.filePath,
             fileName: item.fileName,
             status,
-            sizeBefore: item.sizeBytes,
+            sizeBefore: liveSizeBytes,
             message: msg
           };
           this.emit({
             skippedCount,
             completedFiles,
+            batchProgressPct: computeBatchPct(-1, 0),
+            currentFileEtaSec: 0,
+            rollingEtaSec: remEta,
+            elapsedSec: Math.round((Date.now() - batchStartMs) / 1000),
             lastEvent: entry,
             currentFileStatus: status
           });
@@ -766,23 +1182,97 @@ export class CompressionEngine {
         }
 
         // 4-point Verification Gate
-        this.emit({ currentFileStatus: 'VERIFYING', currentFileProgressPct: 100 });
+        const postEncodeStartMs = Date.now();
+        lastTelemetryEmitMs = postEncodeStartMs;
+        this.emit({
+          currentFileStatus: 'VERIFYING',
+          currentFileProgressPct: 100,
+          currentFileEtaSec: Math.max(1, Math.round(overheadEmaSec))
+        });
+
         const verifySettings = this.activeSettings!;
         const minSavings = getEffectiveMinSavingsPercent(verifySettings);
         const verification = await verifyEncodedOutput({
           ffprobePath: binaries.ffprobe,
           tempPath: tmpPath,
-          originalBytes: item.sizeBytes,
+          originalBytes: liveSizeBytes,
           srcProbe,
           minSavingsPercent: minSavings,
           exitCode: encodeResult.exitCode,
           cancelled: false
         });
 
+        // Re-check stop/skip after verification before committing replacement!
+        if (this.stopRequested || this.skipCurrentRequested) {
+          await deleteFileWithRetry(tmpPath, 6, 100);
+          this.activeTmpPath = null;
+
+          const status: FileStatus = 'CANCELLED';
+          const msg = this.stopRequested
+            ? 'Stopped safely by user before replacement; original untouched'
+            : 'Skipped current file before replacement; original untouched';
+
+          if (this.skipCurrentRequested) {
+            skippedCount += 1;
+            completedFiles += 1;
+            completedWorkSec += estEncodeSecs[i] + estOverheadSecs[i];
+          }
+
+          params.db.insertFileRecord({
+            runId,
+            filePath: item.filePath,
+            fileSizeBefore: liveSizeBytes,
+            mtimeMs: liveMtimeMs,
+            status,
+            codecBefore: srcProbe.codec,
+            width: srcProbe.width,
+            height: srcProbe.height,
+            sourceWidth: srcProbe.width,
+            sourceHeight: srcProbe.height,
+            durationSec: srcProbe.durationSec,
+            sourceFps: srcProbe.fps || 30,
+            encodeSec,
+            encoderUsed: encodeResult.encoder,
+            qualityProfile: verifySettings.qualityProfile,
+            qualityValue,
+            speedMode: verifySettings.speedMode,
+            disposalMode: verifySettings.disposalMode,
+            quietMode: verifySettings.quietMode,
+            audioBitrateBps: srcProbe.audioBitrateBps ?? null,
+            hwSignature,
+            notes: msg
+          });
+
+          const remEta = this.stopRequested
+            ? 0
+            : smoothRollingEta(remainingWorkAfterIndex(i, batchRatioEma), true);
+          this.emit({
+            skippedCount,
+            completedFiles,
+            batchProgressPct: computeBatchPct(-1, 0),
+            currentFileEtaSec: 0,
+            rollingEtaSec: remEta,
+            elapsedSec: Math.round((Date.now() - batchStartMs) / 1000),
+            lastEvent: {
+              timestamp: new Date().toISOString(),
+              filePath: item.filePath,
+              fileName: item.fileName,
+              status,
+              sizeBefore: liveSizeBytes,
+              message: msg
+            },
+            currentFileStatus: status
+          });
+
+          if (this.stopRequested) break;
+          continue;
+        }
+
         if (!verification.ok) {
           await deleteFileWithRetry(tmpPath, 6, 100);
           this.activeTmpPath = null;
 
+          const postEncodeSec = Math.round(((Date.now() - postEncodeStartMs) / 1000) * 10) / 10;
           const status: FileStatus = verification.keptOriginal
             ? 'KEPT_ORIGINAL'
             : encodeResult.exitCode !== 0
@@ -791,12 +1281,21 @@ export class CompressionEngine {
 
           if (verification.keptOriginal) {
             keptOriginalCount += 1;
+            // Normal encode completion: update batch speed EMA!
+            if (encodeSec >= 0.4 && estEncodeSecs[i] >= 0.4) {
+              const observedRatio = Math.max(0.2, Math.min(5.0, encodeSec / estEncodeSecs[i]));
+              batchRatioEma =
+                calibratedCompletions === 0
+                  ? batchRatioEma * 0.4 + observedRatio * 0.6
+                  : batchRatioEma * 0.65 + observedRatio * 0.35;
+              calibratedCompletions += 1;
+            }
           } else {
             failedCount += 1;
           }
           completedFiles += 1;
-          completedMediaDurationSec += srcProbe.durationSec;
-          originalBytesProcessed += item.sizeBytes;
+          completedWorkSec += estEncodeSecs[i] + estOverheadSecs[i];
+          originalBytesProcessed += liveSizeBytes;
 
           const note = verification.keptOriginal
             ? verification.reason
@@ -805,31 +1304,40 @@ export class CompressionEngine {
           params.db.insertFileRecord({
             runId,
             filePath: item.filePath,
-            fileSizeBefore: item.sizeBytes,
-            mtimeMs: item.mtimeMs,
+            fileSizeBefore: liveSizeBytes,
+            mtimeMs: liveMtimeMs,
             fileSizeAfter: verification.outputBytes ?? null,
             savedBytes: verification.savedBytes ?? null,
             savedPct: verification.savedPct ?? null,
             status,
             codecBefore: srcProbe.codec,
             codecAfter: verification.outProbe?.codec ?? null,
-            width: srcProbe.width,
-            height: srcProbe.height,
+            width: verification.outProbe?.width ?? srcProbe.width,
+            height: verification.outProbe?.height ?? srcProbe.height,
+            sourceWidth: srcProbe.width,
+            sourceHeight: srcProbe.height,
             durationSec: srcProbe.durationSec,
+            sourceFps: srcProbe.fps || 30,
             encodeSec,
+            postEncodeSec,
             encoderUsed: encodeResult.encoder,
             qualityProfile: verifySettings.qualityProfile,
+            qualityValue,
             speedMode: verifySettings.speedMode,
             disposalMode: verifySettings.disposalMode,
+            quietMode: verifySettings.quietMode,
+            audioBitrateBps: srcProbe.audioBitrateBps ?? null,
+            hwSignature,
             notes: note
           });
 
+          const remEta = smoothRollingEta(remainingWorkAfterIndex(i, batchRatioEma), true);
           const entry: RunLogEntry = {
             timestamp: new Date().toISOString(),
             filePath: item.filePath,
             fileName: item.fileName,
             status,
-            sizeBefore: item.sizeBytes,
+            sizeBefore: liveSizeBytes,
             sizeAfter: verification.outputBytes,
             savedBytes: verification.savedBytes,
             savedPct: verification.savedPct,
@@ -841,15 +1349,26 @@ export class CompressionEngine {
             failedCount,
             completedFiles,
             originalBytesProcessed,
-            batchProgressPct: Math.round((completedFiles / queuedItems.length) * 1000) / 10,
+            batchProgressPct: computeBatchPct(-1, 0),
+            currentFileEtaSec: 0,
+            rollingEtaSec: remEta,
+            elapsedSec: Math.round((Date.now() - batchStartMs) / 1000),
             lastEvent: entry,
             currentFileStatus: status
           });
           continue;
         }
 
+        // Clear activeTmpPath before entering atomic swap so stopImmediately cannot delete tmpPath mid-swap
+        this.activeTmpPath = null;
+
         // Safe Replacement (Atomic Staging Swap) + Timestamp Preservation
-        let replaceRes: { ok: true; backupPath?: string; notes?: string };
+        let replaceRes: {
+          ok: true;
+          backupPath?: string;
+          notes?: string;
+          pendingCrossDrive?: { stagingPath: string; backupPath: string };
+        };
         const replaceSettings = this.activeSettings!;
         try {
           replaceRes = await safeReplaceWithOriginalDisposal({
@@ -860,47 +1379,58 @@ export class CompressionEngine {
             relativePath: item.relativePath,
             disposalMode: replaceSettings.disposalMode,
             backupFolderPath: replaceSettings.backupFolderPath,
-            onCrossDriveBackup: (sPath, bPath) => this.enqueueCrossDriveBackup(sPath, bPath)
+            deferCrossDriveBackup: true
           });
         } catch (err) {
           // Critical guard: only delete tmpPath if the original is safely back on disk
           if (fs.existsSync(item.filePath)) {
             await deleteFileWithRetry(tmpPath, 5, 100);
           }
-          this.activeTmpPath = null;
           const replaceErr = err instanceof Error ? err.message : String(err);
 
           failedCount += 1;
           completedFiles += 1;
-          completedMediaDurationSec += srcProbe.durationSec;
+          completedWorkSec += estEncodeSecs[i] + estOverheadSecs[i];
 
           params.db.insertFileRecord({
             runId,
             filePath: item.filePath,
-            fileSizeBefore: item.sizeBytes,
-            mtimeMs: item.mtimeMs,
+            fileSizeBefore: liveSizeBytes,
+            mtimeMs: liveMtimeMs,
             status: 'FAILED_REPLACE',
             codecBefore: srcProbe.codec,
             width: srcProbe.width,
             height: srcProbe.height,
+            sourceWidth: srcProbe.width,
+            sourceHeight: srcProbe.height,
             durationSec: srcProbe.durationSec,
+            sourceFps: srcProbe.fps || 30,
             encodeSec,
             encoderUsed: encodeResult.encoder,
             qualityProfile: replaceSettings.qualityProfile,
+            qualityValue,
             speedMode: replaceSettings.speedMode,
             disposalMode: replaceSettings.disposalMode,
+            quietMode: replaceSettings.quietMode,
+            audioBitrateBps: srcProbe.audioBitrateBps ?? null,
+            hwSignature,
             notes: replaceErr
           });
 
+          const remEta = smoothRollingEta(remainingWorkAfterIndex(i, batchRatioEma), true);
           this.emit({
             failedCount,
             completedFiles,
+            batchProgressPct: computeBatchPct(-1, 0),
+            currentFileEtaSec: 0,
+            rollingEtaSec: remEta,
+            elapsedSec: Math.round((Date.now() - batchStartMs) / 1000),
             lastEvent: {
               timestamp: new Date().toISOString(),
               filePath: item.filePath,
               fileName: item.fileName,
               status: 'FAILED_REPLACE',
-              sizeBefore: item.sizeBytes,
+              sizeBefore: liveSizeBytes,
               message: replaceErr
             },
             currentFileStatus: 'FAILED_REPLACE'
@@ -908,23 +1438,35 @@ export class CompressionEngine {
           continue;
         }
 
-        this.activeTmpPath = null;
-
+        const postEncodeSec = Math.round(((Date.now() - postEncodeStartMs) / 1000) * 10) / 10;
         const finalStat = fs.statSync(finalPath);
         const outputBytes = verification.outputBytes!;
         const savedBytes = verification.savedBytes!;
         const savedPct = verification.savedPct!;
 
+        // Update live calibration EMAs from successful completion
+        if (encodeSec >= 0.4 && estEncodeSecs[i] >= 0.4) {
+          const observedRatio = Math.max(0.2, Math.min(5.0, encodeSec / estEncodeSecs[i]));
+          batchRatioEma =
+            calibratedCompletions === 0
+              ? batchRatioEma * 0.4 + observedRatio * 0.6
+              : batchRatioEma * 0.65 + observedRatio * 0.35;
+          calibratedCompletions += 1;
+        }
+        if (postEncodeSec >= 0.1 && postEncodeSec <= 25) {
+          overheadEmaSec = overheadEmaSec * 0.65 + postEncodeSec * 0.35;
+        }
+
         replacedCount += 1;
         completedFiles += 1;
-        completedMediaDurationSec += srcProbe.durationSec;
+        completedWorkSec += estEncodeSecs[i] + estOverheadSecs[i];
         savedBytesSoFar += savedBytes;
-        originalBytesProcessed += item.sizeBytes;
+        originalBytesProcessed += liveSizeBytes;
 
-        params.db.insertFileRecord({
+        const insertedId = params.db.insertFileRecord({
           runId,
           filePath: finalPath,
-          fileSizeBefore: item.sizeBytes,
+          fileSizeBefore: liveSizeBytes,
           mtimeMs: finalStat.mtimeMs,
           fileSizeAfter: outputBytes,
           savedBytes,
@@ -934,25 +1476,46 @@ export class CompressionEngine {
           codecAfter: verification.outProbe?.codec ?? encodeResult.targetCodec,
           width: verification.outProbe?.width ?? srcProbe.width,
           height: verification.outProbe?.height ?? srcProbe.height,
+          sourceWidth: srcProbe.width,
+          sourceHeight: srcProbe.height,
           durationSec: verification.outProbe?.durationSec ?? srcProbe.durationSec,
+          sourceFps: srcProbe.fps || 30,
           encodeSec,
+          postEncodeSec,
           encoderUsed: encodeResult.encoder,
           qualityProfile: replaceSettings.qualityProfile,
+          qualityValue,
           speedMode: replaceSettings.speedMode,
           disposalMode: replaceSettings.disposalMode,
+          quietMode: replaceSettings.quietMode,
+          audioBitrateBps: srcProbe.audioBitrateBps ?? null,
+          hwSignature,
           notes: replaceRes.notes ?? null,
           backupPath: replaceRes.backupPath ?? null
         });
 
+        if (replaceRes.pendingCrossDrive) {
+          this.enqueueCrossDriveBackup(
+            replaceRes.pendingCrossDrive.stagingPath,
+            replaceRes.pendingCrossDrive.backupPath,
+            params.db,
+            insertedId,
+            path.basename(finalPath),
+            liveSizeBytes
+          );
+        }
+
+        const remEta = smoothRollingEta(remainingWorkAfterIndex(i, batchRatioEma), true);
         const entry: RunLogEntry = {
           timestamp: new Date().toISOString(),
           filePath: finalPath,
           fileName: path.basename(finalPath),
           status: 'REPLACED',
-          sizeBefore: item.sizeBytes,
+          sizeBefore: liveSizeBytes,
           sizeAfter: outputBytes,
           savedBytes,
-          savedPct
+          savedPct,
+          message: replaceRes.notes
         };
 
         this.emit({
@@ -960,7 +1523,9 @@ export class CompressionEngine {
           completedFiles,
           savedBytesSoFar,
           originalBytesProcessed,
-          batchProgressPct: Math.round((completedFiles / queuedItems.length) * 1000) / 10,
+          batchProgressPct: computeBatchPct(-1, 0),
+          currentFileEtaSec: 0,
+          rollingEtaSec: remEta,
           elapsedSec: Math.round((Date.now() - batchStartMs) / 1000),
           lastEvent: entry,
           currentFileStatus: 'REPLACED'
@@ -988,7 +1553,9 @@ export class CompressionEngine {
         running: false,
         pendingBackups: 0,
         state: finalRunStatus,
+        currentFileEtaSec: 0,
         rollingEtaSec: 0,
+        batchProgressPct: wasManualStop ? this.state.batchProgressPct : 100,
         elapsedSec: Math.round((Date.now() - batchStartMs) / 1000),
         postJobAction: finalPostJobAction
       });
@@ -1014,10 +1581,13 @@ export class CompressionEngine {
         running: false,
         pendingBackups: 0,
         state: 'error',
+        currentFileEtaSec: null,
+        rollingEtaSec: null,
         errorMessage: msg
       });
       return this.getState();
     } finally {
+      clearInterval(heartbeatTimer);
       this.activeChild = null;
       this.activeTmpPath = null;
       this.activeSettings = null;
@@ -1034,6 +1604,7 @@ export class CompressionEngine {
     settings: AppSettings;
     hardware: HardwareProfile;
     useHwDecode: boolean;
+    compatibilityFallback?: boolean;
     onTelemetry: (outTimeSec: number, fps: number, speedMult: number) => void;
   }): Promise<{
     exitCode: number | null;
@@ -1050,6 +1621,7 @@ export class CompressionEngine {
       availableEncoders: params.hardware.availableEncoders,
       logicalCores: params.hardware.logicalCores,
       useHwDecode: params.useHwDecode,
+      compatibilityFallback: params.compatibilityFallback,
       includeProgressPipe: true
     });
 
@@ -1194,8 +1766,24 @@ export async function safeReplaceWithOriginalDisposal(params: {
   disposalMode: DisposalMode;
   backupFolderPath?: string | null;
   onCrossDriveBackup?: (stagingPath: string, backupPath: string) => void;
+  deferCrossDriveBackup?: boolean;
   beforePlaceHook?: () => void;
-}): Promise<{ ok: true; backupPath?: string; notes?: string }> {
+}): Promise<{
+  ok: true;
+  backupPath?: string;
+  notes?: string;
+  pendingCrossDrive?: { stagingPath: string; backupPath: string };
+}> {
+  // Hard guard: refuse to overwrite an existing different target file (e.g., same-stem conflict)
+  if (
+    normalizeMediaPath(params.finalPath) !== normalizeMediaPath(params.srcPath) &&
+    fs.existsSync(params.finalPath)
+  ) {
+    throw new Error(
+      `Refusing to overwrite existing target file: ${path.basename(params.finalPath)}`
+    );
+  }
+
   const origStat = fs.statSync(params.srcPath);
   const parsedSrc = path.parse(params.srcPath);
 
@@ -1221,6 +1809,23 @@ export async function safeReplaceWithOriginalDisposal(params: {
     throw err;
   }
 
+  // Verify finalPath is confirmed on disk with size > 0; rollback if unexpectedly empty
+  let finalStat: fs.Stats;
+  try {
+    finalStat = fs.statSync(params.finalPath);
+    if (finalStat.size <= 0) {
+      throw new Error('Final output is missing or empty after placement');
+    }
+  } catch (err) {
+    try {
+      deleteFileSyncBestEffort(params.finalPath);
+      await renameWithRetry(stagingPath, params.srcPath);
+    } catch {
+      // best effort rollback
+    }
+    throw err;
+  }
+
   // Step 3: Restore original timestamps on finalPath (non-fatal)
   try {
     fs.utimesSync(params.finalPath, origStat.atime, origStat.mtime);
@@ -1229,28 +1834,27 @@ export async function safeReplaceWithOriginalDisposal(params: {
   }
   await restoreCreationTimeWindows(params.finalPath, origStat.birthtimeMs);
 
-  // Verify finalPath is confirmed on disk with size > 0 before disposing staged original
-  const finalStat = fs.statSync(params.finalPath);
-  if (finalStat.size <= 0) {
-    throw new Error('Final output is missing or empty after placement');
-  }
-
-  // Step 4: Dispose staged original safely
+  // Step 4: Dispose staged original safely (non-fatal so already-replaced files never falsely report FAILED_REPLACE)
   let backupPath: string | undefined;
   let notes: string | undefined;
+  let pendingCrossDrive: { stagingPath: string; backupPath: string } | undefined;
 
   if (params.disposalMode === 'recycle_bin') {
-    const readablePath = getUniqueSiblingPath(
-      parsedSrc.dir,
-      parsedSrc.name,
-      ' (original)',
-      parsedSrc.ext
-    );
-    await renameWithRetry(stagingPath, readablePath);
     try {
-      await shell.trashItem(readablePath);
+      const readablePath = getUniqueSiblingPath(
+        parsedSrc.dir,
+        parsedSrc.name,
+        ' (original)',
+        parsedSrc.ext
+      );
+      await renameWithRetry(stagingPath, readablePath);
+      try {
+        await shell.trashItem(readablePath);
+      } catch (err) {
+        notes = `Replaced cleanly, but Recycle Bin move failed (${err instanceof Error ? err.message : String(err)}); original kept at ${path.basename(readablePath)}`;
+      }
     } catch (err) {
-      notes = `Replaced cleanly, but Recycle Bin move failed (${err instanceof Error ? err.message : String(err)}); original kept at ${path.basename(readablePath)}`;
+      notes = `Replaced cleanly, but original disposal failed (${err instanceof Error ? err.message : String(err)}); original kept at ${path.basename(stagingPath)}`;
     }
   } else if (params.disposalMode === 'backup_folder') {
     const customDir = params.backupFolderPath?.trim();
@@ -1258,69 +1862,83 @@ export async function safeReplaceWithOriginalDisposal(params: {
       ? `${parsedSrc.root.replace(/[:\\/]+/g, '') || 'Root'}_Drive`
       : 'Local_Drive';
     const backupRoot = customDir
-      ? path.join(customDir, driveTag)
+      ? path.join(customDir, '_SafeShrink_Backups', driveTag)
       : path.join(params.rootPath, '_SafeShrink_Backups');
     backupPath = getUniqueBackupPath(backupRoot, params.relativePath);
     const srcDriveRoot = path.parse(path.resolve(stagingPath)).root.toLowerCase();
     const dstDriveRoot = path.parse(path.resolve(backupPath)).root.toLowerCase();
     const isCrossDrive = srcDriveRoot !== dstDriveRoot;
 
-    if (isCrossDrive && params.onCrossDriveBackup) {
-      params.onCrossDriveBackup(stagingPath, backupPath);
-    } else if (isCrossDrive) {
-      await transferBackupAsync(stagingPath, backupPath);
-    } else {
-      fs.mkdirSync(path.dirname(backupPath), { recursive: true });
-      try {
-        await renameWithRetry(stagingPath, backupPath);
-      } catch {
+    try {
+      if (isCrossDrive && params.deferCrossDriveBackup) {
+        pendingCrossDrive = { stagingPath, backupPath };
+      } else if (isCrossDrive && params.onCrossDriveBackup) {
+        params.onCrossDriveBackup(stagingPath, backupPath);
+      } else if (isCrossDrive) {
         await transferBackupAsync(stagingPath, backupPath);
+      } else {
+        fs.mkdirSync(path.dirname(backupPath), { recursive: true });
+        try {
+          await renameWithRetry(stagingPath, backupPath);
+        } catch {
+          await transferBackupAsync(stagingPath, backupPath);
+        }
       }
+    } catch (err) {
+      backupPath = undefined;
+      notes = `Replaced cleanly, but backup move failed (${err instanceof Error ? err.message : String(err)}); original kept at ${path.basename(stagingPath)}`;
     }
   } else {
-    fs.unlinkSync(stagingPath);
+    try {
+      fs.unlinkSync(stagingPath);
+    } catch (err) {
+      notes = `Replaced cleanly, but deleting staged original failed (${err instanceof Error ? err.message : String(err)}); original kept at ${path.basename(stagingPath)}`;
+    }
   }
 
-  return { ok: true, backupPath, notes };
+  return { ok: true, backupPath, notes, pendingCrossDrive };
+}
+
+function extractSentinelBackupRoot(filePath: string): string | null {
+  const marker = `${path.sep}_SafeShrink_Backups${path.sep}`;
+  const lowerPath = process.platform === 'win32' ? filePath.toLowerCase() : filePath;
+  const lowerMarker = process.platform === 'win32' ? marker.toLowerCase() : marker;
+  const idx = lowerPath.indexOf(lowerMarker);
+  if (idx !== -1) {
+    return filePath.slice(0, idx + `_SafeShrink_Backups`.length + 1);
+  }
+  return null;
 }
 
 export function getBackupStatsForRoots(
   db: SafeShrinkDatabase,
   customBackupFolder?: string | null
 ): BackupStats {
-  const history = db.queryHistory({ limit: 500 });
+  const trackedPaths = db.getTrackedBackupPaths();
   const backupRoots = new Set<string>();
   const customTrimmed = customBackupFolder?.trim();
-  const customNorm = customTrimmed ? normalizeMediaPath(customTrimmed) : null;
   let totalBackupBytes = 0;
   let backupCount = 0;
 
-  for (const row of history.rows) {
-    if (row.backup_path && fs.existsSync(row.backup_path)) {
-      backupCount += 1;
-      try {
-        totalBackupBytes += fs.statSync(row.backup_path).size;
-      } catch {
-        // ignore
-      }
-      const marker = `${path.sep}_SafeShrink_Backups${path.sep}`;
-      const idx = row.backup_path.indexOf(marker);
-      if (idx !== -1) {
-        backupRoots.add(row.backup_path.slice(0, idx + `_SafeShrink_Backups`.length + 1));
-      } else if (
-        customTrimmed &&
-        customNorm &&
-        normalizeMediaPath(row.backup_path).startsWith(`${customNorm}${path.sep}`)
-      ) {
-        backupRoots.add(customTrimmed);
-      } else {
-        backupRoots.add(path.dirname(row.backup_path));
-      }
+  for (const backupPath of trackedPaths) {
+    if (!fs.existsSync(backupPath)) continue;
+    backupCount += 1;
+    try {
+      totalBackupBytes += fs.statSync(backupPath).size;
+    } catch {
+      // ignore
+    }
+    const sentinelRoot = extractSentinelBackupRoot(backupPath);
+    if (sentinelRoot) {
+      backupRoots.add(sentinelRoot);
+    } else if (customTrimmed) {
+      backupRoots.add(customTrimmed);
     }
   }
 
   if (customTrimmed && fs.existsSync(customTrimmed) && backupRoots.size === 0) {
-    backupRoots.add(customTrimmed);
+    const sentinel = path.join(customTrimmed, '_SafeShrink_Backups');
+    backupRoots.add(fs.existsSync(sentinel) ? sentinel : customTrimmed);
   }
 
   return {
@@ -1330,6 +1948,27 @@ export function getBackupStatsForRoots(
   };
 }
 
+function pruneEmptyDirsUpTo(startDir: string, stopAtDir: string | null): void {
+  let current = path.resolve(startDir);
+  const stopNorm = stopAtDir ? normalizeMediaPath(stopAtDir) : null;
+
+  for (let depth = 0; depth < 16; depth++) {
+    try {
+      const entries = fs.readdirSync(current);
+      if (entries.length > 0) break;
+      fs.rmdirSync(current);
+    } catch {
+      break;
+    }
+    if (stopNorm && normalizeMediaPath(current) === stopNorm) {
+      break;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+}
+
 export function clearBackupsFromRoots(
   db: SafeShrinkDatabase,
   customBackupFolder?: string | null
@@ -1337,27 +1976,62 @@ export function clearBackupsFromRoots(
   deletedCount: number;
   freedBytes: number;
 } {
-  const stats = getBackupStatsForRoots(db, customBackupFolder);
-  const seen = new Set<string>();
+  const trackedPaths = db.getTrackedBackupPaths();
+  const deletedNorms = new Set<string>();
+  const sentinelDirs = new Set<string>();
   let deletedCount = 0;
   let freedBytes = 0;
 
-  const walkDelete = (dir: string): void => {
+  // 1. Delete every explicitly tracked SafeShrink backup file from SQLite (safe even for legacy custom dirs)
+  for (const backupPath of trackedPaths) {
+    const norm = normalizeMediaPath(backupPath);
+    if (deletedNorms.has(norm)) continue;
+    const sentinelRoot = extractSentinelBackupRoot(backupPath);
+    if (sentinelRoot) {
+      sentinelDirs.add(sentinelRoot);
+    }
+    if (!fs.existsSync(backupPath)) continue;
+    try {
+      const s = fs.statSync(backupPath);
+      if (!s.isFile()) continue;
+      fs.unlinkSync(backupPath);
+      deletedNorms.add(norm);
+      deletedCount += 1;
+      freedBytes += s.size;
+      pruneEmptyDirsUpTo(path.dirname(backupPath), sentinelRoot);
+    } catch {
+      // ignore locked/inaccessible file
+    }
+  }
+
+  // 2. Also clean any remaining files strictly inside verified `_SafeShrink_Backups` sentinel directories
+  const customTrimmed = customBackupFolder?.trim();
+  if (customTrimmed) {
+    const customSentinel = path.join(customTrimmed, '_SafeShrink_Backups');
+    if (fs.existsSync(customSentinel)) {
+      sentinelDirs.add(customSentinel);
+    }
+  }
+
+  const walkDeleteSentinel = (dir: string): void => {
     if (!fs.existsSync(dir)) return;
     const entries = fs.readdirSync(dir, { withFileTypes: true });
     for (const entry of entries) {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        walkDelete(full);
+        walkDeleteSentinel(full);
         try {
           fs.rmdirSync(full);
         } catch {
           // ignore non-empty
         }
       } else if (entry.isFile()) {
+        const norm = normalizeMediaPath(full);
+        if (deletedNorms.has(norm)) continue;
         try {
           const s = fs.statSync(full);
           fs.unlinkSync(full);
+          deletedNorms.add(norm);
           deletedCount += 1;
           freedBytes += s.size;
         } catch {
@@ -1367,17 +2041,20 @@ export function clearBackupsFromRoots(
     }
   };
 
-  for (const root of stats.backupRoots) {
-    const norm = normalizeMediaPath(root);
-    if (seen.has(norm)) continue;
-    seen.add(norm);
-    walkDelete(root);
-    if (!customBackupFolder || normalizeMediaPath(customBackupFolder) !== norm) {
-      try {
-        fs.rmdirSync(root);
-      } catch {
-        // ignore
-      }
+  const seenSentinel = new Set<string>();
+  for (const sDir of sentinelDirs) {
+    // Double-check sentinel invariant: NEVER wipe a folder not named _SafeShrink_Backups
+    if (path.basename(path.resolve(sDir)).toLowerCase() !== '_safeshrink_backups') {
+      continue;
+    }
+    const norm = normalizeMediaPath(sDir);
+    if (seenSentinel.has(norm)) continue;
+    seenSentinel.add(norm);
+    walkDeleteSentinel(sDir);
+    try {
+      fs.rmdirSync(sDir);
+    } catch {
+      // ignore
     }
   }
 

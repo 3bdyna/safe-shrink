@@ -20,6 +20,11 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
+/* Never break Arabic cursive joining with non-zero letter-spacing in RTL */
+html[dir="rtl"] * {
+  letter-spacing: 0 !important;
+}
+
 /* Native <select> & <option> contrast on Windows Chromium */
 select {
   color: #18181b;

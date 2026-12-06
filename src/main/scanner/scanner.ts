@@ -4,7 +4,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { HARD_BLOCKED_DIR_NAMES, VIDEO_EXTENSIONS } from '../../shared/presets';
+import {
+  HARD_BLOCKED_DIR_NAMES,
+  VIDEO_EXTENSIONS,
+  buildHardwareSignature,
+  selectEncoderForSettings
+} from '../../shared/presets';
 import type {
   AppSettings,
   DriveInfo,
@@ -18,7 +23,11 @@ import type {
 import { SafeShrinkDatabase, normalizeMediaPath } from '../db/database';
 import { probeMediaFile } from '../engine/verifier';
 import { getBinaryPaths } from '../ffmpeg/binaries';
-import { estimateFileCompression } from './estimator';
+import {
+  type CalibrationFactors,
+  computeCalibrationFactors,
+  estimateFileCompression
+} from './estimator';
 
 const execFileAsync = promisify(execFile);
 
@@ -29,6 +38,48 @@ const CLOUD_MASK =
   FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
 
 const STALE_TEMP_SUFFIXES = ['.__vc_tmp.mp4', '.__hb_tmp.mp4'];
+
+const CLOUD_SYNC_DIR_NAMES = new Set<string>([
+  'onedrive',
+  'onedrive - personal',
+  'iclouddrive',
+  'icloud drive',
+  'icloud photos',
+  'dropbox',
+  'google drive',
+  'googledrive',
+  'box',
+  'box sync',
+  'mega',
+  'megasync'
+]);
+
+function getKnownCloudRoots(): string[] {
+  const envRoots = [
+    process.env.OneDrive,
+    process.env.OneDriveConsumer,
+    process.env.OneDriveCommercial
+  ]
+    .filter((p): p is string => Boolean(p && p.trim()))
+    .map((p) => normalizeMediaPath(p));
+  return Array.from(new Set(envRoots));
+}
+
+function isCloudSyncDirName(dirName: string): boolean {
+  const lower = dirName.trim().toLowerCase();
+  return CLOUD_SYNC_DIR_NAMES.has(lower) || lower.startsWith('onedrive - ');
+}
+
+function isInsideCloudSyncLocation(targetPath: string, knownCloudRoots: string[]): boolean {
+  const norm = normalizeMediaPath(targetPath);
+  for (const root of knownCloudRoots) {
+    if (norm === root || norm.startsWith(`${root}${path.sep}`)) {
+      return true;
+    }
+  }
+  const segments = norm.split(path.sep).filter(Boolean);
+  return segments.some((seg) => isCloudSyncDirName(seg));
+}
 
 export function isPathHardBlocked(targetPath: string): boolean {
   const resolved = path.resolve(targetPath);
@@ -105,7 +156,7 @@ async function detectCloudPlaceholders(filePaths: string[]): Promise<Set<string>
     return cloudSet;
   }
 
-  const chunkSize = 200;
+  const chunkSize = 2000;
   const script = `
 [Console]::InputEncoding = [System.Text.Encoding]::UTF8
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -188,9 +239,26 @@ interface DiscoveredEntry {
 
 export class SafeScanner {
   private cancelled = false;
+  private lastCleanedTempCount = 0;
 
   cancel(): void {
     this.cancelled = true;
+  }
+
+  private getCalibration(
+    settings: AppSettings,
+    hardware: HardwareProfile,
+    db?: SafeShrinkDatabase
+  ): CalibrationFactors | undefined {
+    if (!db || db.isClosed()) return undefined;
+    try {
+      const encoder = selectEncoderForSettings(settings, hardware.availableEncoders);
+      const hwSig = buildHardwareSignature(hardware);
+      const samples = db.getCalibrationSamples(encoder, settings.speedMode, hwSig, 40);
+      return computeCalibrationFactors(samples, settings, hardware);
+    } catch {
+      return undefined;
+    }
   }
 
   async scan(
@@ -203,25 +271,43 @@ export class SafeScanner {
     this.cancelled = false;
     const startMs = Date.now();
     const binaries = getBinaryPaths();
+    const calibration = this.getCalibration(settings, hardware, db);
 
     const uniqueRoots = Array.from(
       new Set(roots.map((r) => path.resolve(r)).filter((r) => fs.existsSync(r)))
     );
 
+    const knownCloudRoots = getKnownCloudRoots();
     const discovered: DiscoveredEntry[] = [];
     const seenPaths = new Set<string>();
     let cleanedTempCount = 0;
+    let lastProgressEmitMs = 0;
 
-    const walkDir = (dirPath: string, rootPath: string): void => {
+    const emitThrottled = (ev: ScanProgressEvent, force = false): void => {
+      if (!onProgress) return;
+      const now = Date.now();
+      if (force || now - lastProgressEmitMs >= 120) {
+        lastProgressEmitMs = now;
+        onProgress(ev);
+      }
+    };
+
+    const walkDir = async (
+      dirPath: string,
+      rootPath: string,
+      allowCloudSubdirs: boolean
+    ): Promise<void> => {
       if (this.cancelled) return;
       if (isPathHardBlocked(dirPath)) return;
 
       let entries: fs.Dirent[];
       try {
-        entries = fs.readdirSync(dirPath, { withFileTypes: true });
+        entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
       } catch {
         return;
       }
+
+      const subdirs: string[] = [];
 
       for (const entry of entries) {
         if (this.cancelled) return;
@@ -232,9 +318,18 @@ export class SafeScanner {
         }
 
         if (entry.isDirectory()) {
-          if (!HARD_BLOCKED_DIR_NAMES.has(entry.name.toLowerCase())) {
-            walkDir(fullPath, rootPath);
+          if (HARD_BLOCKED_DIR_NAMES.has(entry.name.toLowerCase())) {
+            continue;
           }
+          // Never descend into OneDrive / iCloud / Dropbox / Google Drive unless user explicitly picked a cloud root
+          if (
+            !allowCloudSubdirs &&
+            (isCloudSyncDirName(entry.name) ||
+              isInsideCloudSyncLocation(fullPath, knownCloudRoots))
+          ) {
+            continue;
+          }
+          subdirs.push(fullPath);
           continue;
         }
 
@@ -246,7 +341,7 @@ export class SafeScanner {
         }
         if (STALE_TEMP_SUFFIXES.some((suffix) => lowerName.endsWith(suffix))) {
           try {
-            fs.unlinkSync(fullPath);
+            await fs.promises.unlink(fullPath);
             cleanedTempCount += 1;
           } catch {
             // ignore locked temp file
@@ -262,7 +357,7 @@ export class SafeScanner {
         seenPaths.add(norm);
 
         try {
-          const stat = fs.statSync(fullPath);
+          const stat = await fs.promises.stat(fullPath);
           discovered.push({
             filePath: fullPath,
             rootPath,
@@ -274,7 +369,7 @@ export class SafeScanner {
           });
 
           if (discovered.length % 25 === 0) {
-            onProgress?.({
+            emitThrottled({
               phase: 'discovering',
               discoveredCount: discovered.length,
               probedCount: 0,
@@ -286,6 +381,11 @@ export class SafeScanner {
           // ignore inaccessible file
         }
       }
+
+      for (const sub of subdirs) {
+        if (this.cancelled) return;
+        await walkDir(sub, rootPath, allowCloudSubdirs);
+      }
     };
 
     for (const root of uniqueRoots) {
@@ -293,9 +393,10 @@ export class SafeScanner {
       if (isPathHardBlocked(root)) continue;
 
       try {
-        const stat = fs.statSync(root);
+        const stat = await fs.promises.stat(root);
         if (stat.isDirectory()) {
-          walkDir(root, root);
+          const allowCloud = isInsideCloudSyncLocation(root, knownCloudRoots);
+          await walkDir(root, root, allowCloud);
         } else if (stat.isFile()) {
           const lowerName = path.basename(root).toLowerCase();
           if (lowerName.includes('.__vc_orig_tmp') || lowerName.includes('.__vc_bak_tmp')) {
@@ -303,7 +404,7 @@ export class SafeScanner {
           }
           if (STALE_TEMP_SUFFIXES.some((s) => lowerName.endsWith(s))) {
             try {
-              fs.unlinkSync(root);
+              await fs.promises.unlink(root);
               cleanedTempCount += 1;
             } catch {
               // ignore
@@ -330,29 +431,27 @@ export class SafeScanner {
       }
     }
 
+    this.lastCleanedTempCount = cleanedTempCount;
+
     if (this.cancelled) {
-      onProgress?.({
-        phase: 'cancelled',
-        discoveredCount: discovered.length,
-        probedCount: 0,
-        totalToProbe: 0
-      });
+      emitThrottled(
+        {
+          phase: 'cancelled',
+          discoveredCount: discovered.length,
+          probedCount: 0,
+          totalToProbe: 0
+        },
+        true
+      );
       return this.buildSummary(uniqueRoots, [], cleanedTempCount, startMs);
     }
 
-    onProgress?.({
-      phase: 'checking_cloud',
-      discoveredCount: discovered.length,
-      probedCount: 0,
-      totalToProbe: discovered.length
-    });
-
-    const cloudSet = await detectCloudPlaceholders(discovered.map((d) => d.filePath));
     const minBytes = Math.max(0, settings.minFileSizeMb) * 1024 * 1024;
-
     const preClassified: ScannedFileItem[] = [];
-    const toProbe: Array<{ index: number; entry: DiscoveredEntry }> = [];
+    const cloudCandidates: Array<{ index: number; entry: DiscoveredEntry; norm: string }> = [];
+    const seenTargetMp4 = new Set<string>();
 
+    // Run fast local checks BEFORE cloud placeholder PowerShell check so skipped files don't waste PS spawns
     for (const entry of discovered) {
       const norm = normalizeMediaPath(entry.filePath);
       const id = crypto.createHash('sha1').update(norm).digest('hex').slice(0, 16);
@@ -368,13 +467,6 @@ export class SafeScanner {
         mtimeMs: entry.mtimeMs,
         status: 'QUEUED'
       };
-
-      if (cloudSet.has(norm)) {
-        baseItem.status = 'SKIP_CLOUD';
-        baseItem.reason = 'Cloud-only / offline placeholder';
-        preClassified.push(baseItem);
-        continue;
-      }
 
       if (entry.sizeBytes <= 0) {
         baseItem.status = 'SKIP_CORRUPT';
@@ -401,15 +493,17 @@ export class SafeScanner {
 
       const parsed = path.parse(entry.filePath);
       const targetMp4Path = path.join(parsed.dir, `${parsed.name}.mp4`);
+      const targetMp4Norm = normalizeMediaPath(targetMp4Path);
       if (
-        normalizeMediaPath(targetMp4Path) !== norm &&
-        fs.existsSync(targetMp4Path)
+        (targetMp4Norm !== norm && fs.existsSync(targetMp4Path)) ||
+        seenTargetMp4.has(targetMp4Norm)
       ) {
         baseItem.status = 'SKIP_CONFLICT';
         baseItem.reason = `Target already exists: ${path.basename(targetMp4Path)}`;
         preClassified.push(baseItem);
         continue;
       }
+      seenTargetMp4.add(targetMp4Norm);
 
       if (entry.sizeBytes < minBytes) {
         baseItem.status = 'SKIP_SMALL';
@@ -420,11 +514,40 @@ export class SafeScanner {
 
       const idx = preClassified.length;
       preClassified.push(baseItem);
-      toProbe.push({ index: idx, entry });
+      cloudCandidates.push({ index: idx, entry, norm });
+    }
+
+    const cloudCheckTargets = cloudCandidates.filter((c) =>
+      isInsideCloudSyncLocation(c.entry.filePath, knownCloudRoots)
+    );
+
+    let cloudSet = new Set<string>();
+    if (cloudCheckTargets.length > 0) {
+      emitThrottled(
+        {
+          phase: 'checking_cloud',
+          discoveredCount: discovered.length,
+          probedCount: 0,
+          totalToProbe: cloudCheckTargets.length
+        },
+        true
+      );
+      cloudSet = await detectCloudPlaceholders(cloudCheckTargets.map((c) => c.entry.filePath));
+    }
+    const toProbe: Array<{ index: number; entry: DiscoveredEntry }> = [];
+
+    for (const candidate of cloudCandidates) {
+      if (cloudSet.has(candidate.norm)) {
+        const item = preClassified[candidate.index];
+        item.status = 'SKIP_CLOUD';
+        item.reason = 'Cloud-only / offline placeholder';
+        continue;
+      }
+      toProbe.push({ index: candidate.index, entry: candidate.entry });
     }
 
     let probedCount = 0;
-    const concurrency = 4;
+    const concurrency = Math.min(8, Math.max(4, Math.floor(os.cpus().length / 2)));
     let cursor = 0;
 
     const worker = async (): Promise<void> => {
@@ -445,23 +568,35 @@ export class SafeScanner {
         } else {
           item.probe = probe;
           const codecLower = probe.codec.toLowerCase();
-          if (!settings.includeAlreadyHevc && (codecLower === 'hevc' || codecLower === 'h265' || codecLower === 'av1')) {
+          if (
+            !settings.includeAlreadyHevc &&
+            (codecLower === 'hevc' || codecLower === 'h265' || codecLower === 'av1')
+          ) {
             item.status = 'SKIP_CODEC';
             item.reason = `Already ${codecLower.toUpperCase()}`;
           } else {
             item.status = 'QUEUED';
-            item.estimate = estimateFileCompression(entry.sizeBytes, probe, settings, hardware);
+            item.estimate = estimateFileCompression(
+              entry.sizeBytes,
+              probe,
+              settings,
+              hardware,
+              calibration
+            );
           }
         }
 
         probedCount += 1;
-        onProgress?.({
-          phase: 'probing',
-          discoveredCount: discovered.length,
-          probedCount,
-          totalToProbe: toProbe.length,
-          currentPath: entry.filePath
-        });
+        emitThrottled(
+          {
+            phase: 'probing',
+            discoveredCount: discovered.length,
+            probedCount,
+            totalToProbe: toProbe.length,
+            currentPath: entry.filePath
+          },
+          probedCount === toProbe.length
+        );
       }
     };
 
@@ -470,12 +605,15 @@ export class SafeScanner {
     );
 
     if (this.cancelled) {
-      onProgress?.({
-        phase: 'cancelled',
-        discoveredCount: discovered.length,
-        probedCount,
-        totalToProbe: toProbe.length
-      });
+      emitThrottled(
+        {
+          phase: 'cancelled',
+          discoveredCount: discovered.length,
+          probedCount,
+          totalToProbe: toProbe.length
+        },
+        true
+      );
       return this.buildSummary(uniqueRoots, [], cleanedTempCount, startMs);
     }
 
@@ -485,12 +623,15 @@ export class SafeScanner {
       .sort((a, b) => a.sizeBytes - b.sizeBytes);
     const skipped = preClassified.filter((i) => i.status !== 'QUEUED');
 
-    onProgress?.({
-      phase: 'done',
-      discoveredCount: discovered.length,
-      probedCount,
-      totalToProbe: toProbe.length
-    });
+    emitThrottled(
+      {
+        phase: 'done',
+        discoveredCount: discovered.length,
+        probedCount,
+        totalToProbe: toProbe.length
+      },
+      true
+    );
 
     return this.buildSummary(uniqueRoots, [...queued, ...skipped], cleanedTempCount, startMs);
   }
@@ -502,63 +643,141 @@ export class SafeScanner {
     db?: SafeShrinkDatabase
   ): Promise<ScanSummary> {
     const binaries = getBinaryPaths();
-    const updated: ScannedFileItem[] = [];
+    const calibration = this.getCalibration(settings, hardware, db);
+    const minBytes = Math.max(0, settings.minFileSizeMb) * 1024 * 1024;
+    const updated: ScannedFileItem[] = items.map((item) => ({ ...item }));
+    const toProbeIndices: number[] = [];
 
-    for (const item of items) {
-      if (item.status === 'SKIP_PROCESSED' && db && !settings.reprocessCompleted) {
-        const stillSkipped = db.isAlreadyHandled(
+    for (let i = 0; i < updated.length; i++) {
+      const item = updated[i];
+
+      // Never auto-queue hard-skipped conflict/cloud/corrupt items
+      if (
+        item.status === 'SKIP_CONFLICT' ||
+        item.status === 'SKIP_CLOUD' ||
+        item.status === 'SKIP_CORRUPT'
+      ) {
+        continue;
+      }
+
+      // Re-evaluate history check in both directions when reprocessCompleted changes
+      const handledByHistory =
+        !settings.reprocessCompleted &&
+        db !== undefined &&
+        db.isAlreadyHandled(
           item.filePath,
           item.sizeBytes,
           item.mtimeMs,
           settings.qualityProfile,
           settings.speedMode
         );
-        if (!stillSkipped) {
-          let probe = item.probe ?? null;
-          if (!probe && binaries.ffprobeExists) {
-            probe = await probeMediaFile(binaries.ffprobe, item.filePath);
-          }
-          if (probe && probe.width > 0 && probe.height > 0 && probe.durationSec > 0) {
-            updated.push({
-              ...item,
-              probe,
-              status: 'QUEUED',
-              reason: undefined,
-              estimate: estimateFileCompression(item.sizeBytes, probe, settings, hardware)
-            });
-            continue;
-          }
-        }
+
+      if (handledByHistory) {
+        updated[i] = {
+          ...item,
+          status: 'SKIP_PROCESSED',
+          reason: 'Already processed in history',
+          estimate: undefined
+        };
+        continue;
+      }
+
+      // Re-evaluate minFileSizeMb in both directions
+      if (item.sizeBytes < minBytes) {
+        updated[i] = {
+          ...item,
+          status: 'SKIP_SMALL',
+          reason: `Smaller than ${settings.minFileSizeMb} MB`,
+          estimate: undefined
+        };
+        continue;
       }
 
       if (!item.probe) {
-        updated.push(item);
+        toProbeIndices.push(i);
         continue;
       }
 
       const codecLower = item.probe.codec.toLowerCase();
-      if (item.status === 'QUEUED' || item.status === 'SKIP_CODEC') {
-        if (
-          !settings.includeAlreadyHevc &&
-          (codecLower === 'hevc' || codecLower === 'h265' || codecLower === 'av1')
-        ) {
-          updated.push({
-            ...item,
-            status: 'SKIP_CODEC',
-            reason: `Already ${codecLower.toUpperCase()}`,
-            estimate: undefined
-          });
-        } else {
-          updated.push({
-            ...item,
-            status: 'QUEUED',
-            reason: undefined,
-            estimate: estimateFileCompression(item.sizeBytes, item.probe, settings, hardware)
-          });
-        }
+      if (
+        !settings.includeAlreadyHevc &&
+        (codecLower === 'hevc' || codecLower === 'h265' || codecLower === 'av1')
+      ) {
+        updated[i] = {
+          ...item,
+          status: 'SKIP_CODEC',
+          reason: `Already ${codecLower.toUpperCase()}`,
+          estimate: undefined
+        };
       } else {
-        updated.push(item);
+        updated[i] = {
+          ...item,
+          status: 'QUEUED',
+          reason: undefined,
+          estimate: estimateFileCompression(
+            item.sizeBytes,
+            item.probe,
+            settings,
+            hardware,
+            calibration
+          )
+        };
       }
+    }
+
+    // Probe newly un-skipped items concurrently
+    if (toProbeIndices.length > 0 && binaries.ffprobeExists) {
+      const concurrency = Math.min(6, Math.max(2, Math.floor(os.cpus().length / 2)));
+      let cursor = 0;
+      const worker = async (): Promise<void> => {
+        while (true) {
+          const pos = cursor++;
+          if (pos >= toProbeIndices.length) break;
+          const idx = toProbeIndices[pos];
+          const item = updated[idx];
+          const probe = await probeMediaFile(binaries.ffprobe, item.filePath);
+          if (!probe || probe.width <= 0 || probe.height <= 0 || probe.durationSec <= 0) {
+            updated[idx] = {
+              ...item,
+              status: 'SKIP_CORRUPT',
+              reason: 'Invalid or unreadable video stream',
+              estimate: undefined
+            };
+          } else {
+            const codecLower = probe.codec.toLowerCase();
+            if (
+              !settings.includeAlreadyHevc &&
+              (codecLower === 'hevc' || codecLower === 'h265' || codecLower === 'av1')
+            ) {
+              updated[idx] = {
+                ...item,
+                probe,
+                status: 'SKIP_CODEC',
+                reason: `Already ${codecLower.toUpperCase()}`,
+                estimate: undefined
+              };
+            } else {
+              updated[idx] = {
+                ...item,
+                probe,
+                status: 'QUEUED',
+                reason: undefined,
+                estimate: estimateFileCompression(
+                  item.sizeBytes,
+                  probe,
+                  settings,
+                  hardware,
+                  calibration
+                )
+              };
+            }
+          }
+        }
+      };
+
+      await Promise.all(
+        Array.from({ length: Math.min(concurrency, toProbeIndices.length) }, () => worker())
+      );
     }
 
     const queued = updated
@@ -569,7 +788,7 @@ export class SafeScanner {
     return this.buildSummary(
       Array.from(new Set(updated.map((i) => i.rootPath))),
       [...queued, ...skipped],
-      0,
+      this.lastCleanedTempCount,
       Date.now()
     );
   }
@@ -578,13 +797,21 @@ export class SafeScanner {
     items: ScannedFileItem[],
     fileId: string,
     settings: AppSettings,
-    hardware: HardwareProfile
+    hardware: HardwareProfile,
+    db?: SafeShrinkDatabase
   ): Promise<ScanSummary> {
     const binaries = getBinaryPaths();
+    const calibration = this.getCalibration(settings, hardware, db);
     const updated: ScannedFileItem[] = [];
 
     for (const item of items) {
       if (item.id !== fileId) {
+        updated.push(item);
+        continue;
+      }
+
+      // Safety guard: never allow force-queuing target-conflict or cloud-only placeholders
+      if (item.status === 'SKIP_CONFLICT' || item.status === 'SKIP_CLOUD') {
         updated.push(item);
         continue;
       }
@@ -605,7 +832,13 @@ export class SafeScanner {
           probe,
           status: 'QUEUED',
           reason: undefined,
-          estimate: estimateFileCompression(item.sizeBytes, probe, settings, hardware)
+          estimate: estimateFileCompression(
+            item.sizeBytes,
+            probe,
+            settings,
+            hardware,
+            calibration
+          )
         });
       }
     }
@@ -618,7 +851,7 @@ export class SafeScanner {
     return this.buildSummary(
       Array.from(new Set(updated.map((i) => i.rootPath))),
       [...queued, ...skipped],
-      0,
+      this.lastCleanedTempCount,
       Date.now()
     );
   }

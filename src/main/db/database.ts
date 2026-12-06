@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { DEFAULT_SETTINGS } from '../../shared/presets';
 import type {
   AppSettings,
+  CalibrationSample,
   FileRecordRow,
   FileStatus,
   HardwareProfile,
@@ -40,10 +41,20 @@ export interface NewFileRecord {
   disposalMode?: string | null;
   notes?: string | null;
   backupPath?: string | null;
+  sourceFps?: number | null;
+  qualityValue?: number | null;
+  quietMode?: boolean | null;
+  sourceWidth?: number | null;
+  sourceHeight?: number | null;
+  audioBitrateBps?: number | null;
+  postEncodeSec?: number | null;
+  hwSignature?: string | null;
 }
 
 export class SafeShrinkDatabase {
   private db: DatabaseSync;
+  private closed = false;
+  private stmtIsHandled: ReturnType<DatabaseSync['prepare']> | null = null;
   public readonly dbPath: string;
 
   constructor(customDbPath?: string) {
@@ -66,6 +77,9 @@ export class SafeShrinkDatabase {
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
       PRAGMA foreign_keys = ON;
+      PRAGMA busy_timeout = 5000;
+      PRAGMA temp_store = MEMORY;
+      PRAGMA cache_size = -16000;
 
       CREATE TABLE IF NOT EXISTS settings (
         key TEXT PRIMARY KEY,
@@ -114,17 +128,71 @@ export class SafeShrinkDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_file_records_norm_path ON file_records(normalized_path);
       CREATE INDEX IF NOT EXISTS idx_file_records_status ON file_records(status);
-      CREATE INDEX IF NOT EXISTS idx_file_records_created_at ON file_records(created_at);
+      CREATE INDEX IF NOT EXISTS idx_file_records_run_id ON file_records(run_id);
+      CREATE INDEX IF NOT EXISTS idx_file_records_backup_path ON file_records(backup_path) WHERE backup_path IS NOT NULL;
     `);
 
-    try {
-      this.db.exec('ALTER TABLE file_records ADD COLUMN skip_cleared INTEGER NOT NULL DEFAULT 0');
-    } catch {
-      // column already exists
+    const migrations = [
+      'ALTER TABLE file_records ADD COLUMN skip_cleared INTEGER NOT NULL DEFAULT 0',
+      'ALTER TABLE file_records ADD COLUMN source_fps REAL',
+      'ALTER TABLE file_records ADD COLUMN quality_value INTEGER',
+      'ALTER TABLE file_records ADD COLUMN quiet_mode INTEGER',
+      'ALTER TABLE file_records ADD COLUMN source_width INTEGER',
+      'ALTER TABLE file_records ADD COLUMN source_height INTEGER',
+      'ALTER TABLE file_records ADD COLUMN audio_bitrate_bps INTEGER',
+      'ALTER TABLE file_records ADD COLUMN post_encode_sec REAL',
+      'ALTER TABLE file_records ADD COLUMN hw_signature TEXT'
+    ];
+
+    for (const sql of migrations) {
+      try {
+        this.db.exec(sql);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!msg.toLowerCase().includes('duplicate column')) {
+          throw err;
+        }
+      }
     }
+
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_file_records_calib
+        ON file_records(encoder_used, speed_mode, status, id DESC);
+    `);
+
+    this.stmtIsHandled = this.db.prepare(
+      `SELECT status, file_size_before, file_size_after, mtime_ms, notes, quality_profile, speed_mode, skip_cleared
+       FROM file_records
+       WHERE normalized_path = ?
+       ORDER BY id DESC
+       LIMIT 1`
+    );
+  }
+
+  isClosed(): boolean {
+    return this.closed;
+  }
+
+  recoverOrphanedRuns(): number {
+    if (this.closed) return 0;
+    const res = this.db
+      .prepare(
+        `UPDATE runs SET status = 'stopped', finished_at = ? WHERE status = 'running'`
+      )
+      .run(new Date().toISOString());
+    return Number(res.changes ?? 0);
   }
 
   close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      if (this.dbPath !== ':memory:') {
+        this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+      }
+    } catch {
+      // non-fatal on exit
+    }
     this.db.close();
   }
 
@@ -208,6 +276,7 @@ export class SafeShrinkDatabase {
     runId: number,
     stats: { replacedCount: number; savedBytes: number; status: 'completed' | 'stopped' | 'error' }
   ): void {
+    if (this.closed) return;
     this.db
       .prepare(
         `UPDATE runs
@@ -224,6 +293,7 @@ export class SafeShrinkDatabase {
   }
 
   insertFileRecord(record: NewFileRecord): number {
+    if (this.closed) return -1;
     const normalizedPath = normalizeMediaPath(record.filePath);
     const res = this.db
       .prepare(
@@ -231,8 +301,10 @@ export class SafeShrinkDatabase {
           run_id, file_path, normalized_path, file_size_before, mtime_ms,
           file_size_after, saved_bytes, saved_pct, status,
           codec_before, codec_after, width, height, duration_sec, encode_sec,
-          encoder_used, quality_profile, speed_mode, disposal_mode, notes, backup_path, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          encoder_used, quality_profile, speed_mode, disposal_mode, notes, backup_path,
+          source_fps, quality_value, quiet_mode, source_width, source_height,
+          audio_bitrate_bps, post_encode_sec, hw_signature, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         record.runId,
@@ -256,9 +328,116 @@ export class SafeShrinkDatabase {
         record.disposalMode ?? null,
         record.notes ?? null,
         record.backupPath ?? null,
+        record.sourceFps ?? null,
+        record.qualityValue ?? null,
+        record.quietMode === null || record.quietMode === undefined
+          ? null
+          : record.quietMode
+            ? 1
+            : 0,
+        record.sourceWidth ?? null,
+        record.sourceHeight ?? null,
+        record.audioBitrateBps ?? null,
+        record.postEncodeSec ?? null,
+        record.hwSignature ?? null,
         new Date().toISOString()
       );
     return Number(res.lastInsertRowid);
+  }
+
+  updateFileRecordBackupFailure(recordId: number, note: string): void {
+    if (this.closed || recordId <= 0) return;
+    this.db
+      .prepare(
+        `UPDATE file_records
+         SET backup_path = NULL,
+             notes = CASE WHEN notes IS NULL OR notes = '' THEN ? ELSE notes || ' | ' || ? END
+         WHERE id = ?`
+      )
+      .run(note, note, recordId);
+  }
+
+  getTrackedBackupPaths(): string[] {
+    if (this.closed) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT backup_path
+         FROM file_records
+         WHERE backup_path IS NOT NULL AND backup_path != ''`
+      )
+      .all() as Array<{ backup_path: string }>;
+    return rows.map((r) => r.backup_path);
+  }
+
+  getCalibrationSamples(
+    encoderUsed: string,
+    speedMode: string,
+    hwSignature: string | null,
+    limit = 40
+  ): CalibrationSample[] {
+    if (this.closed) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT
+           file_size_before, file_size_after, width, height,
+           source_width, source_height, duration_sec, encode_sec, post_encode_sec,
+           source_fps, codec_before, codec_after, encoder_used, quality_profile,
+           quality_value, speed_mode, quiet_mode, audio_bitrate_bps
+         FROM file_records
+         WHERE encoder_used = ?
+           AND speed_mode = ?
+           AND status IN ('REPLACED', 'KEPT_ORIGINAL')
+           AND file_size_before > 0
+           AND file_size_after IS NOT NULL AND file_size_after > 0
+           AND duration_sec IS NOT NULL AND duration_sec >= 2
+           AND encode_sec IS NOT NULL AND encode_sec >= 0.4
+           AND width IS NOT NULL AND width > 0
+           AND height IS NOT NULL AND height > 0
+           AND (? IS NULL OR hw_signature IS NULL OR hw_signature = ?)
+         ORDER BY id DESC
+         LIMIT ?`
+      )
+      .all(encoderUsed, speedMode, hwSignature, hwSignature, limit) as Array<{
+      file_size_before: number;
+      file_size_after: number;
+      width: number;
+      height: number;
+      source_width: number | null;
+      source_height: number | null;
+      duration_sec: number;
+      encode_sec: number;
+      post_encode_sec: number | null;
+      source_fps: number | null;
+      codec_before: string | null;
+      codec_after: string | null;
+      encoder_used: string;
+      quality_profile: string | null;
+      quality_value: number | null;
+      speed_mode: string;
+      quiet_mode: number | null;
+      audio_bitrate_bps: number | null;
+    }>;
+
+    return rows.map((r) => ({
+      fileSizeBefore: r.file_size_before,
+      fileSizeAfter: r.file_size_after,
+      width: r.width,
+      height: r.height,
+      sourceWidth: r.source_width ?? r.width,
+      sourceHeight: r.source_height ?? r.height,
+      durationSec: r.duration_sec,
+      encodeSec: r.encode_sec,
+      postEncodeSec: r.post_encode_sec,
+      sourceFps: r.source_fps && r.source_fps > 0 ? r.source_fps : 30,
+      codecBefore: (r.codec_before ?? 'h264').toLowerCase(),
+      codecAfter: r.codec_after,
+      encoderUsed: r.encoder_used,
+      qualityProfile: r.quality_profile ?? 'balanced',
+      qualityValue: r.quality_value,
+      speedMode: r.speed_mode,
+      quietMode: r.quiet_mode === 1,
+      audioBitrateBps: r.audio_bitrate_bps
+    }));
   }
 
   allowRetry(normalizedPath: string): void {
@@ -275,15 +454,16 @@ export class SafeShrinkDatabase {
     activeSpeedMode?: string
   ): boolean {
     const norm = normalizeMediaPath(filePath);
-    const row = this.db
-      .prepare(
+    const row = (
+      this.stmtIsHandled ??
+      this.db.prepare(
         `SELECT status, file_size_before, file_size_after, mtime_ms, notes, quality_profile, speed_mode, skip_cleared
          FROM file_records
          WHERE normalized_path = ?
          ORDER BY id DESC
          LIMIT 1`
       )
-      .get(norm) as
+    ).get(norm) as
       | {
           status: FileStatus;
           file_size_before: number;
@@ -343,9 +523,13 @@ export class SafeShrinkDatabase {
       } else if (params.statusFilter === 'kept_original') {
         whereClauses.push("status = 'KEPT_ORIGINAL'");
       } else if (params.statusFilter === 'skipped') {
-        whereClauses.push("status LIKE 'SKIP_%'");
+        whereClauses.push(
+          "status IN ('SKIP_CODEC', 'SKIP_CONFLICT', 'SKIP_CORRUPT', 'SKIP_CLOUD', 'SKIP_SMALL', 'SKIP_PROCESSED')"
+        );
       } else if (params.statusFilter === 'failed') {
-        whereClauses.push("(status LIKE 'FAILED_%' OR status = 'CANCELLED')");
+        whereClauses.push(
+          "status IN ('FAILED_ENCODE', 'FAILED_VERIFY', 'FAILED_REPLACE', 'CANCELLED')"
+        );
       }
     }
 
@@ -498,7 +682,10 @@ export class SafeShrinkDatabase {
 
     const escapeCsv = (val: unknown): string => {
       if (val === null || val === undefined) return '';
-      const str = String(val);
+      let str = String(val);
+      if (/^[=+\-@\t\r]/.test(str)) {
+        str = `'${str}`;
+      }
       if (/[",\r\n]/.test(str)) {
         return `"${str.replace(/"/g, '""')}"`;
       }

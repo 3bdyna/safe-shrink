@@ -77,7 +77,11 @@ export type EncoderId =
   | 'av1_nvenc'
   | 'h264_nvenc'
   | 'hevc_qsv'
+  | 'av1_qsv'
+  | 'h264_qsv'
   | 'hevc_amf'
+  | 'av1_amf'
+  | 'h264_amf'
   | 'libx265'
   | 'libx264'
   | 'libsvtav1';
@@ -120,7 +124,16 @@ export interface MediaProbeInfo {
   height: number;
   durationSec: number;
   bitrateBps: number;
+  videoBitrateBps?: number;
+  audioBitrateBps?: number;
+  audioChannels?: number[];
   fps: number;
+  pixFmt?: string;
+  bitDepth?: number;
+  isHdr?: boolean;
+  colorPrimaries?: string;
+  colorTransfer?: string;
+  colorSpace?: string;
   audioCodecs: string[];
   hasAudio: boolean;
   subtitleCodecs: string[];
@@ -131,6 +144,32 @@ export interface EstimateResult {
   estimatedSavingsPct: number;
   estimatedDurationSec: number;
   confidence: 'high' | 'medium' | 'low';
+  predictedOutputBytes?: number;
+  estimatedEncodeSec?: number;
+  estimatedOverheadSec?: number;
+  rawSavingsPct?: number;
+  likelyKeptOriginal?: boolean;
+}
+
+export interface CalibrationSample {
+  fileSizeBefore: number;
+  fileSizeAfter: number;
+  width: number;
+  height: number;
+  sourceWidth: number;
+  sourceHeight: number;
+  durationSec: number;
+  encodeSec: number;
+  postEncodeSec: number | null;
+  sourceFps: number;
+  codecBefore: string;
+  codecAfter: string | null;
+  encoderUsed: string;
+  qualityProfile: string;
+  qualityValue: number | null;
+  speedMode: string;
+  quietMode: boolean;
+  audioBitrateBps: number | null;
 }
 
 export interface ScannedFileItem {
@@ -202,6 +241,7 @@ export interface CompressionProgressEvent {
   skippedCount: number;
   savedBytesSoFar: number;
   originalBytesProcessed: number;
+  currentFileEtaSec?: number | null;
   rollingEtaSec: number | null;
   elapsedSec: number;
   pendingBackups: number;
@@ -247,6 +287,15 @@ export interface FileRecordRow {
   disposal_mode: string | null;
   notes: string | null;
   backup_path: string | null;
+  skip_cleared?: number;
+  source_fps?: number | null;
+  quality_value?: number | null;
+  quiet_mode?: number | null;
+  source_width?: number | null;
+  source_height?: number | null;
+  audio_bitrate_bps?: number | null;
+  post_encode_sec?: number | null;
+  hw_signature?: string | null;
   created_at: string;
 }
 

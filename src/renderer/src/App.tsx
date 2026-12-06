@@ -35,6 +35,7 @@ const INITIAL_COMPRESSION: CompressionProgressEvent = {
   skippedCount: 0,
   savedBytesSoFar: 0,
   originalBytesProcessed: 0,
+  currentFileEtaSec: null,
   rollingEtaSec: null,
   elapsedSec: 0,
   pendingBackups: 0,
@@ -63,7 +64,8 @@ export default function App() {
   useEffect(() => {
     document.documentElement.lang = settings.language;
     document.documentElement.dir = settings.language === 'ar' ? 'rtl' : 'ltr';
-  }, [settings.language]);
+    document.title = t.appName;
+  }, [settings.language, t.appName]);
 
   // Apply theme & native color-scheme for Windows Chromium popups
   useEffect(() => {
@@ -79,27 +81,44 @@ export default function App() {
     return () => mq.removeEventListener('change', apply);
   }, [settings.theme]);
 
-  // Initial load & IPC event subscriptions
+  // Initial load & IPC event subscriptions — load fast UI state immediately without blocking on hardware probing
   useEffect(() => {
     let active = true;
-    Promise.all([
-      window.safeShrink.getAppInfo(),
-      window.safeShrink.getSettings(),
-      window.safeShrink.listDrives(),
-      window.safeShrink.getCompressionState(),
-      window.safeShrink.getHardwareProfile(false)
-    ])
-      .then(([info, loadedSettings, driveList, compState, hw]) => {
-        if (!active) return;
-        setAppInfo(info);
-        setSettings(loadedSettings);
-        setDrives(driveList);
-        setCompression(compState);
-        setHardware(hw);
+
+    window.safeShrink
+      .getSettings()
+      .then((loaded) => {
+        if (active) setSettings(loaded);
       })
-      .catch(() => {
-        // ignore initial load race
-      });
+      .catch(() => {});
+
+    window.safeShrink
+      .getAppInfo()
+      .then((info) => {
+        if (active) setAppInfo(info);
+      })
+      .catch(() => {});
+
+    window.safeShrink
+      .getCompressionState()
+      .then((compState) => {
+        if (active) setCompression(compState);
+      })
+      .catch(() => {});
+
+    window.safeShrink
+      .listDrives()
+      .then((driveList) => {
+        if (active) setDrives(driveList);
+      })
+      .catch(() => {});
+
+    window.safeShrink
+      .getHardwareProfile(false)
+      .then((hw) => {
+        if (active) setHardware(hw);
+      })
+      .catch(() => {});
 
     const unsubScan = window.safeShrink.onScanProgress((ev) => {
       setScanProgress(ev);
@@ -130,9 +149,23 @@ export default function App() {
     };
   }, []);
 
+  const scanSeqRef = useRef(0);
+  const reEstimateSeqRef = useRef(0);
+  const reEstimateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (reEstimateTimerRef.current) clearTimeout(reEstimateTimerRef.current);
+    };
+  }, []);
+
   const runScan = useCallback(async (roots: string[]) => {
+    const mySeq = ++scanSeqRef.current;
     if (roots.length === 0) {
+      await window.safeShrink.cancelScan().catch(() => {});
       setScanSummary(null);
+      setIsScanning(false);
+      setScanProgress(null);
       return;
     }
     setIsScanning(true);
@@ -144,10 +177,14 @@ export default function App() {
     });
     try {
       const summary = await window.safeShrink.scanPaths(roots);
-      setScanSummary(summary);
+      if (scanSeqRef.current === mySeq) {
+        setScanSummary(summary);
+      }
     } finally {
-      setIsScanning(false);
-      setScanProgress(null);
+      if (scanSeqRef.current === mySeq) {
+        setIsScanning(false);
+        setScanProgress(null);
+      }
     }
   }, []);
 
@@ -165,18 +202,45 @@ export default function App() {
   scanRef.current = scanSummary;
 
   const handleUpdateSettings = useCallback(async (partial: Partial<AppSettings>) => {
+    setSettings((prev) => ({
+      ...prev,
+      ...partial,
+      customOptions: {
+        ...prev.customOptions,
+        ...(partial.customOptions ?? {})
+      }
+    }));
+
     const saved = await window.safeShrink.updateSettings(partial);
     setSettings(saved);
-    if (
-      scanRef.current &&
-      (partial.qualityProfile !== undefined ||
-        partial.speedMode !== undefined ||
-        partial.customOptions !== undefined ||
-        partial.includeAlreadyHevc !== undefined ||
-        partial.reprocessCompleted !== undefined)
-    ) {
-      const updated = await window.safeShrink.reEstimateScan(scanRef.current.items);
-      setScanSummary(updated);
+
+    const needsReEstimate =
+      partial.qualityProfile !== undefined ||
+      partial.speedMode !== undefined ||
+      partial.customOptions !== undefined ||
+      partial.includeAlreadyHevc !== undefined ||
+      partial.reprocessCompleted !== undefined ||
+      partial.minFileSizeMb !== undefined ||
+      partial.minSavingsPercent !== undefined ||
+      partial.quietMode !== undefined;
+
+    if (scanRef.current && needsReEstimate) {
+      if (reEstimateTimerRef.current) {
+        clearTimeout(reEstimateTimerRef.current);
+      }
+      const seq = ++reEstimateSeqRef.current;
+      reEstimateTimerRef.current = setTimeout(() => {
+        const currentScan = scanRef.current;
+        if (!currentScan) return;
+        window.safeShrink
+          .reEstimateScan(currentScan.items)
+          .then((updated) => {
+            if (reEstimateSeqRef.current === seq) {
+              setScanSummary(updated);
+            }
+          })
+          .catch(() => {});
+      }, 140);
     }
   }, []);
 
@@ -224,11 +288,14 @@ export default function App() {
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <h1 className="text-base font-semibold tracking-tight">{t.appName}</h1>
+                <h1 className="text-base font-semibold ltr:tracking-tight">{t.appName}</h1>
                 {appInfo && (
-                  <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-500 dark:bg-zinc-800 dark:text-zinc-400">
+                  <bdi
+                    dir="ltr"
+                    className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-500 dark:bg-zinc-800 dark:text-zinc-400"
+                  >
                     v{appInfo.version}
-                  </span>
+                  </bdi>
                 )}
               </div>
               <p className="text-[11px] text-slate-500 dark:text-zinc-400">{t.tagline}</p>
@@ -270,7 +337,9 @@ export default function App() {
               className="hidden items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] font-medium text-slate-600 md:inline-flex dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-300"
             >
               <Cpu className="h-3.5 w-3.5 shrink-0 text-teal-600 dark:text-teal-400" />
-              <bdi className="max-w-[270px] truncate">{hardwarePill}</bdi>
+              <bdi dir="ltr" className="max-w-[270px] truncate">
+                {hardwarePill}
+              </bdi>
             </div>
 
             <button
@@ -319,8 +388,12 @@ export default function App() {
               void runScan(next);
             }}
             onClearRoots={() => {
+              scanSeqRef.current += 1;
+              void window.safeShrink.cancelScan().catch(() => {});
               setSelectedRoots([]);
               setScanSummary(null);
+              setIsScanning(false);
+              setScanProgress(null);
             }}
             onRescan={() => void runScan(selectedRoots)}
             onCancelScan={() => void window.safeShrink.cancelScan()}
@@ -329,7 +402,14 @@ export default function App() {
             onStartCompression={() => {
               if (!scanSummary) return;
               setFeedLog([]);
-              void window.safeShrink.startCompression(scanSummary.items);
+              void window.safeShrink.startCompression(scanSummary.items).catch((err) => {
+                setCompression((prev) => ({
+                  ...prev,
+                  running: false,
+                  state: 'error',
+                  errorMessage: err instanceof Error ? err.message : String(err)
+                }));
+              });
             }}
             onStopAfterCurrent={() => void window.safeShrink.stopAfterCurrent()}
             onSkipCurrent={() => void window.safeShrink.skipCurrent()}

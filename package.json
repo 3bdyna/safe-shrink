@@ -1,6 +1,6 @@
 {
   "name": "safe-shrink",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
   "description": "Zero-data-loss Windows video compressor with GPU acceleration, live savings estimates, SQLite history, and native Arabic/English UI.",
   "main": "./out/main/index.js",

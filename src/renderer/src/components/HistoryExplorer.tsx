@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Download, FolderOpen, RotateCcw, Search, Trash2 } from 'lucide-react';
 import type {
   AppLanguage,
@@ -8,6 +8,7 @@ import type {
 } from '../../../shared/types';
 import type { TranslationDictionary } from '../i18n';
 import { formatBytes, formatShortDate } from '../utils/format';
+import { Ltr, SizeTransition } from './Bidi';
 
 interface HistoryExplorerProps {
   t: TranslationDictionary;
@@ -16,51 +17,86 @@ interface HistoryExplorerProps {
 
 export function HistoryExplorer({ t, language }: HistoryExplorerProps) {
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [statusFilter, setStatusFilter] =
     useState<NonNullable<HistoryQueryParams['statusFilter']>>('all');
   const [sortBy, setSortBy] =
     useState<NonNullable<HistoryQueryParams['sortBy']>>('newest');
+  const [limit, setLimit] = useState(250);
   const [history, setHistory] = useState<HistoryResponse | null>(null);
   const [backupStats, setBackupStats] = useState<BackupStats | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reqSeqRef = useRef(0);
 
-  const loadData = useCallback(async () => {
-    const [h, b] = await Promise.all([
-      window.safeShrink.getHistory({ search, statusFilter, sortBy, limit: 250 }),
-      window.safeShrink.getBackupStats()
-    ]);
-    setHistory(h);
-    setBackupStats(b);
-  }, [search, statusFilter, sortBy]);
+  const showToast = useCallback((msg: string, durationMs = 3800) => {
+    setToast(msg);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToast(null), durationMs);
+  }, []);
 
   useEffect(() => {
-    void loadData();
-  }, [loadData]);
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(search);
+      setLimit(250);
+    }, 240);
+    return () => clearTimeout(timer);
+  }, [search]);
+
+  const loadHistory = useCallback(async () => {
+    const seq = ++reqSeqRef.current;
+    const h = await window.safeShrink.getHistory({
+      search: debouncedSearch,
+      statusFilter,
+      sortBy,
+      limit
+    });
+    if (reqSeqRef.current === seq) {
+      setHistory(h);
+    }
+  }, [debouncedSearch, statusFilter, sortBy, limit]);
+
+  const loadBackupStats = useCallback(async () => {
+    const b = await window.safeShrink.getBackupStats();
+    setBackupStats(b);
+  }, []);
+
+  useEffect(() => {
+    void loadHistory();
+  }, [loadHistory]);
+
+  useEffect(() => {
+    void loadBackupStats();
+  }, [loadBackupStats]);
 
   const handleExportCsv = async () => {
     const res = await window.safeShrink.exportHistoryCsv();
     if (!res.canceled && res.rowCount !== undefined) {
-      setToast(t.exportedCsvToast.replace('{count}', String(res.rowCount)));
-      setTimeout(() => setToast(null), 4000);
+      showToast(t.exportedCsvToast.replace('{count}', String(res.rowCount)), 4000);
     }
   };
 
   const handleAllowRetry = async (normalizedPath: string, fileName: string) => {
     await window.safeShrink.allowRetry(normalizedPath);
-    setToast(t.retryAllowedToast.replace('{name}', fileName));
-    setTimeout(() => setToast(null), 3500);
-    await loadData();
+    showToast(t.retryAllowedToast.replace('{name}', fileName), 3500);
+    await loadHistory();
   };
 
   const handleClearBackups = async () => {
     if (!backupStats || backupStats.backupCount === 0) return;
     const msg = t.clearBackupsConfirm.replace(
       '{size}',
-      formatBytes(backupStats.totalBackupBytes)
+      `\u2066${formatBytes(backupStats.totalBackupBytes)}\u2069`
     );
     if (!window.confirm(msg)) return;
     await window.safeShrink.clearBackups();
-    await loadData();
+    await Promise.all([loadHistory(), loadBackupStats()]);
   };
 
   const totals = history?.totals;
@@ -72,7 +108,7 @@ export function HistoryExplorer({ t, language }: HistoryExplorerProps) {
         <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900">
           <div className="text-xs text-slate-500 dark:text-zinc-400">{t.lifetimeSaved}</div>
           <div className="mt-1 text-2xl font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
-            <bdi>{formatBytes(totals?.totalSavedBytes ?? 0)}</bdi>
+            <Ltr>{formatBytes(totals?.totalSavedBytes ?? 0)}</Ltr>
           </div>
         </div>
         <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900">
@@ -89,7 +125,7 @@ export function HistoryExplorer({ t, language }: HistoryExplorerProps) {
         <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900">
           <div className="text-xs text-slate-500 dark:text-zinc-400">{t.avgSavings}</div>
           <div className="mt-1 text-2xl font-semibold tabular-nums">
-            {totals?.avgSavingsPct ?? 0}%
+            <Ltr>{totals?.avgSavingsPct ?? 0}%</Ltr>
           </div>
         </div>
       </div>
@@ -173,7 +209,7 @@ export function HistoryExplorer({ t, language }: HistoryExplorerProps) {
               >
                 <Trash2 className="h-3.5 w-3.5" />
                 <span>
-                  {t.clearBackups} ({formatBytes(backupStats.totalBackupBytes)})
+                  {t.clearBackups} (<Ltr>{formatBytes(backupStats.totalBackupBytes)}</Ltr>)
                 </span>
               </button>
             </>
@@ -233,12 +269,17 @@ export function HistoryExplorer({ t, language }: HistoryExplorerProps) {
                         </div>
                         <div className="mt-0.5 flex items-center gap-1.5 truncate text-[11px] text-slate-400">
                           {dirPath && (
-                            <span className="truncate font-mono" title={dirPath}>
-                              <bdi>{dirPath}</bdi>
+                            <span
+                              dir="ltr"
+                              className="truncate text-start font-mono rtl:text-right"
+                              title={dirPath}
+                            >
+                              {dirPath}
                             </span>
                           )}
                           <span className="shrink-0">
-                            · {formatShortDate(row.created_at, language)}
+                            {dirPath ? '· ' : ''}
+                            {formatShortDate(row.created_at, language)}
                           </span>
                         </div>
                       </td>
@@ -246,19 +287,15 @@ export function HistoryExplorer({ t, language }: HistoryExplorerProps) {
                       {/* 2. Size & Format */}
                       <td className="px-2.5 py-2.5 align-top tabular-nums">
                         <div className="truncate font-medium">
-                          {row.file_size_before > 0 ? (
-                            <bdi>{formatBytes(row.file_size_before)}</bdi>
-                          ) : (
-                            '—'
-                          )}
-                          {row.file_size_after !== null ? (
-                            <>
-                              {' '}
-                              → <bdi>{formatBytes(row.file_size_after)}</bdi>
-                            </>
-                          ) : null}
+                          <SizeTransition
+                            before={row.file_size_before}
+                            after={row.file_size_after}
+                          />
                         </div>
-                        <div className="mt-0.5 truncate font-mono text-[11px] text-slate-400">
+                        <div
+                          dir="ltr"
+                          className="mt-0.5 truncate text-start font-mono text-[11px] text-slate-400 rtl:text-right"
+                        >
                           {hasCodecInfo ? (
                             <>
                               {row.codec_before ?? '—'}
@@ -277,16 +314,20 @@ export function HistoryExplorer({ t, language }: HistoryExplorerProps) {
                           row.saved_bytes > 0 ? (
                             <div className="text-emerald-700 dark:text-emerald-400">
                               <div className="font-semibold">
-                                +<bdi>{formatBytes(row.saved_bytes)}</bdi>
+                                <Ltr>+{formatBytes(row.saved_bytes)}</Ltr>
                               </div>
-                              <div className="text-[11px] opacity-85">{row.saved_pct}%</div>
+                              <div className="text-[11px] opacity-85">
+                                <Ltr>{row.saved_pct}%</Ltr>
+                              </div>
                             </div>
                           ) : (
                             <div className="text-amber-700 dark:text-amber-400">
                               <div className="font-semibold">
-                                <bdi>{formatBytes(row.saved_bytes)}</bdi>
+                                <Ltr>{formatBytes(row.saved_bytes)}</Ltr>
                               </div>
-                              <div className="text-[11px] opacity-85">{row.saved_pct}%</div>
+                              <div className="text-[11px] opacity-85">
+                                <Ltr>{row.saved_pct}%</Ltr>
+                              </div>
                             </div>
                           )
                         ) : (
@@ -301,6 +342,7 @@ export function HistoryExplorer({ t, language }: HistoryExplorerProps) {
                         </span>
                         {row.notes && (
                           <div
+                            dir="auto"
                             className="mt-0.5 truncate text-[11px] text-slate-400"
                             title={row.notes}
                           >
@@ -341,6 +383,19 @@ export function HistoryExplorer({ t, language }: HistoryExplorerProps) {
             </tbody>
           </table>
         </div>
+        {history && history.rows.length < history.totalCount && (
+          <div className="border-t border-slate-200 bg-slate-50/70 px-4 py-2 text-center dark:border-zinc-800 dark:bg-zinc-950/60">
+            <button
+              type="button"
+              onClick={() => setLimit((prev) => Math.min(500, prev + 250))}
+              className="text-xs font-medium text-teal-700 hover:underline dark:text-teal-400"
+            >
+              {t.loadMoreHistory
+                .replace('{shown}', String(history.rows.length))
+                .replace('{total}', String(history.totalCount))}
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

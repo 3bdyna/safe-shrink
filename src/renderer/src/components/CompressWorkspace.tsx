@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -17,7 +17,7 @@ import {
   Upload,
   X
 } from 'lucide-react';
-import { getVisualMatchPercent } from '../../../shared/presets';
+import { getEffectiveMinSavingsPercent, getVisualMatchPercent } from '../../../shared/presets';
 import type {
   AppSettings,
   CompressionProgressEvent,
@@ -35,6 +35,7 @@ import type {
 } from '../../../shared/types';
 import type { TranslationDictionary } from '../i18n';
 import { formatBytes, formatDuration } from '../utils/format';
+import { Ltr, SizeTransition } from './Bidi';
 
 interface CompressWorkspaceProps {
   t: TranslationDictionary;
@@ -66,29 +67,30 @@ interface CompressWorkspaceProps {
   onNavigateSettings: () => void;
 }
 
+const STATUS_STYLES: Record<string, string> = {
+  QUEUED:
+    'bg-teal-50 text-teal-700 border-teal-200 dark:bg-teal-950/50 dark:text-teal-300 dark:border-teal-900',
+  ENCODING:
+    'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/50 dark:text-sky-300 dark:border-sky-900',
+  VERIFYING:
+    'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/50 dark:text-sky-300 dark:border-sky-900',
+  REPLACED:
+    'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-900',
+  KEPT_ORIGINAL:
+    'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-900',
+  FAILED_ENCODE:
+    'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-900',
+  FAILED_VERIFY:
+    'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-900',
+  FAILED_REPLACE:
+    'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-900',
+  CANCELLED:
+    'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-900'
+};
+
 function StatusBadge({ status, label }: { status: FileStatus; label: string }) {
-  const styles: Record<string, string> = {
-    QUEUED:
-      'bg-teal-50 text-teal-700 border-teal-200 dark:bg-teal-950/50 dark:text-teal-300 dark:border-teal-900',
-    ENCODING:
-      'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/50 dark:text-sky-300 dark:border-sky-900',
-    VERIFYING:
-      'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/50 dark:text-sky-300 dark:border-sky-900',
-    REPLACED:
-      'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-900',
-    KEPT_ORIGINAL:
-      'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-900',
-    FAILED_ENCODE:
-      'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-900',
-    FAILED_VERIFY:
-      'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-900',
-    FAILED_REPLACE:
-      'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-900',
-    CANCELLED:
-      'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-900'
-  };
   const cls =
-    styles[status] ??
+    STATUS_STYLES[status] ??
     'bg-slate-100 text-slate-600 border-slate-200 dark:bg-zinc-800 dark:text-zinc-300 dark:border-zinc-700';
 
   return (
@@ -119,6 +121,11 @@ export function CompressWorkspace(props: CompressWorkspaceProps) {
   const [previewLoadingPath, setPreviewLoadingPath] = useState<string | null>(null);
   const [previewResult, setPreviewResult] = useState<PreviewResult | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
+  const [visibleRowLimit, setVisibleRowLimit] = useState(200);
+
+  useEffect(() => {
+    setVisibleRowLimit(200);
+  }, [scanSummary?.roots]);
 
   const isLiveDashboard =
     compression.state === 'running' ||
@@ -204,9 +211,10 @@ export function CompressWorkspace(props: CompressWorkspaceProps) {
               <div className="flex items-center gap-2 font-medium">
                 <AlertTriangle className="h-4 w-4 shrink-0" />
                 <span>
-                  {t.countdownBanner
-                    .replace('{action}', t.postJobActions[compression.postJobAction])
-                    .replace('{sec}', String(compression.postJobCountdownSec))}
+                  {t.postJobCountdown[compression.postJobAction].replace(
+                    '{sec}',
+                    String(compression.postJobCountdownSec)
+                  )}
                 </span>
               </div>
               <button
@@ -226,18 +234,20 @@ export function CompressWorkspace(props: CompressWorkspaceProps) {
               {t.liveSpaceSaved}
             </div>
             <div className="mt-1 text-2xl font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
-              <bdi>{formatBytes(compression.savedBytesSoFar)}</bdi>
+              <Ltr>{formatBytes(compression.savedBytesSoFar)}</Ltr>
             </div>
           </div>
           <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900">
             <div className="text-xs font-medium text-slate-500 dark:text-zinc-400">
               {t.overallProgress}
             </div>
-            <div className="mt-1 text-2xl font-semibold tabular-nums">
-              {compression.completedFiles} / {compression.totalFiles}{' '}
-              <span className="text-sm font-normal text-slate-500 dark:text-zinc-400">
+            <div className="mt-1 flex items-baseline gap-1.5 text-2xl font-semibold tabular-nums">
+              <Ltr>
+                {compression.completedFiles} / {compression.totalFiles}
+              </Ltr>
+              <Ltr className="text-sm font-normal text-slate-500 dark:text-zinc-400">
                 ({compression.batchProgressPct.toFixed(0)}%)
-              </span>
+              </Ltr>
             </div>
           </div>
           <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900">
@@ -247,18 +257,22 @@ export function CompressWorkspace(props: CompressWorkspaceProps) {
             <div className="mt-1 text-2xl font-semibold tabular-nums">
               {compression.rollingEtaSec === null
                 ? t.calculatingEta
-                : formatDuration(compression.rollingEtaSec)}
+                : formatDuration(compression.rollingEtaSec, settings.language)}
             </div>
           </div>
           <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900">
             <div className="text-xs font-medium text-slate-500 dark:text-zinc-400">
               {t.currentSpeed}
             </div>
-            <div className="mt-1 text-2xl font-semibold tabular-nums">
-              {compression.speedMultiplier > 0 ? `${compression.speedMultiplier.toFixed(2)}x` : '—'}
+            <div className="mt-1 flex items-baseline gap-2 text-2xl font-semibold tabular-nums">
+              <Ltr>
+                {compression.speedMultiplier > 0
+                  ? `${compression.speedMultiplier.toFixed(2)}x`
+                  : '—'}
+              </Ltr>
               {compression.fps > 0 && (
-                <span className="ms-2 text-xs font-normal text-slate-500 dark:text-zinc-400">
-                  {compression.fps} fps
+                <span className="text-xs font-normal text-slate-500 dark:text-zinc-400">
+                  <Ltr>{compression.fps}</Ltr> {t.fpsUnit}
                 </span>
               )}
             </div>
@@ -284,8 +298,18 @@ export function CompressWorkspace(props: CompressWorkspaceProps) {
                     <bdi>{compression.currentFileName ?? '—'}</bdi>
                   </div>
                 </div>
-                <div className="text-sm font-semibold tabular-nums text-teal-700 dark:text-teal-400">
-                  {compression.currentFileProgressPct.toFixed(1)}%
+                <div className="flex shrink-0 items-baseline gap-2 tabular-nums">
+                  {compression.currentFileEtaSec !== null &&
+                    compression.currentFileEtaSec !== undefined &&
+                    compression.currentFileEtaSec > 0 && (
+                      <span className="text-xs text-slate-500 dark:text-zinc-400">
+                        {formatDuration(compression.currentFileEtaSec, settings.language)}{' '}
+                        {t.currentFileEta}
+                      </span>
+                    )}
+                  <Ltr className="text-sm font-semibold text-teal-700 dark:text-teal-400">
+                    {compression.currentFileProgressPct.toFixed(1)}%
+                  </Ltr>
                 </div>
               </div>
 
@@ -300,7 +324,7 @@ export function CompressWorkspace(props: CompressWorkspaceProps) {
 
               <div className="mt-2 flex items-center justify-between text-xs text-slate-500 dark:text-zinc-400">
                 <span>{t.overallProgress}</span>
-                <span className="tabular-nums">{compression.batchProgressPct.toFixed(1)}%</span>
+                <Ltr className="tabular-nums">{compression.batchProgressPct.toFixed(1)}%</Ltr>
               </div>
               <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-zinc-800">
                 <div
@@ -337,7 +361,7 @@ export function CompressWorkspace(props: CompressWorkspaceProps) {
                     onClick={props.onSkipCurrent}
                     className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
                   >
-                    <SkipForward className="h-3.5 w-3.5" />
+                    <SkipForward className="h-3.5 w-3.5 rtl:-scale-x-100" />
                     <span>{t.skipFile}</span>
                   </button>
                   <button
@@ -406,7 +430,7 @@ export function CompressWorkspace(props: CompressWorkspaceProps) {
                   </span>
                 </div>
                 {compression.errorMessage && (
-                  <p className="mt-2 text-xs text-rose-600 dark:text-rose-400">
+                  <p dir="auto" className="mt-2 text-xs text-rose-600 dark:text-rose-400">
                     {compression.errorMessage}
                   </p>
                 )}
@@ -424,7 +448,7 @@ export function CompressWorkspace(props: CompressWorkspaceProps) {
 
         {/* Live Feed */}
         <div className="rounded-xl border border-slate-200 bg-white dark:border-zinc-800 dark:bg-zinc-900">
-          <div className="border-b border-slate-200 px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:border-zinc-800 dark:text-zinc-400">
+          <div className="border-b border-slate-200 px-4 py-2.5 text-xs font-semibold text-slate-500 ltr:uppercase ltr:tracking-wider dark:border-zinc-800 dark:text-zinc-400">
             {t.liveFeedHeading}
           </div>
           <div className="max-h-72 divide-y divide-slate-100 overflow-y-auto dark:divide-zinc-800">
@@ -433,9 +457,9 @@ export function CompressWorkspace(props: CompressWorkspaceProps) {
                 —
               </div>
             ) : (
-              feedLog.map((entry, idx) => (
+              feedLog.map((entry) => (
                 <div
-                  key={`${entry.filePath}-${idx}`}
+                  key={`${entry.timestamp}-${entry.filePath}`}
                   className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs"
                 >
                   <div className="min-w-0 flex-1">
@@ -443,16 +467,20 @@ export function CompressWorkspace(props: CompressWorkspaceProps) {
                       <bdi>{entry.fileName}</bdi>
                     </div>
                     {entry.message && (
-                      <div className="truncate text-slate-500 dark:text-zinc-400">
+                      <div dir="auto" className="truncate text-slate-500 dark:text-zinc-400">
                         {entry.message}
                       </div>
                     )}
                   </div>
                   <div className="flex shrink-0 items-center gap-3">
                     {entry.sizeAfter !== undefined && entry.savedPct !== undefined && (
-                      <span className="whitespace-nowrap tabular-nums text-slate-600 dark:text-zinc-300">
-                        <bdi>{formatBytes(entry.sizeBefore)}</bdi> →{' '}
-                        <bdi>{formatBytes(entry.sizeAfter)}</bdi> ({entry.savedPct}%)
+                      <span className="text-slate-600 dark:text-zinc-300">
+                        <SizeTransition
+                          before={entry.sizeBefore}
+                          after={entry.sizeAfter}
+                          savedPct={entry.savedPct}
+                          showDeltaBadge
+                        />
                       </span>
                     )}
                     <StatusBadge status={entry.status} label={t.statuses[entry.status]} />
@@ -466,7 +494,11 @@ export function CompressWorkspace(props: CompressWorkspaceProps) {
     );
   }
 
-  const queuedItems = scanSummary?.items.filter((i) => i.status === 'QUEUED') ?? [];
+  const queuedCount = scanSummary?.queuedCount ?? 0;
+  const effectiveMinSavings = getEffectiveMinSavingsPercent(settings);
+  const allItems = scanSummary?.items ?? [];
+  const visibleItems = allItems.slice(0, visibleRowLimit);
+  const remainingHiddenRows = Math.max(0, allItems.length - visibleItems.length);
 
   return (
     <div className="space-y-4">
@@ -474,9 +506,12 @@ export function CompressWorkspace(props: CompressWorkspaceProps) {
       <div
         onDragOver={(e) => {
           e.preventDefault();
-          setDragActive(true);
+          if (!dragActive) setDragActive(true);
         }}
-        onDragLeave={() => setDragActive(false)}
+        onDragLeave={(e) => {
+          if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+          setDragActive(false);
+        }}
         onDrop={handleDrop}
         className={`rounded-xl border-2 border-dashed p-4 transition ${
           dragActive
@@ -527,7 +562,7 @@ export function CompressWorkspace(props: CompressWorkspaceProps) {
                 <option value="">{t.drivePlaceholder}</option>
                 {drives.map((d) => (
                   <option key={d.root} value={d.root}>
-                    {`\u2066${d.root}\u2069 (${d.label}${
+                    {`\u2066${d.root}\u2069 (\u2068${d.label}\u2069${
                       d.freeBytes ? ` · \u2066${formatBytes(d.freeBytes)}\u2069 ${t.freeLabel}` : ''
                     })`}
                   </option>
@@ -553,7 +588,9 @@ export function CompressWorkspace(props: CompressWorkspaceProps) {
                   key={root}
                   className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-[11px] dark:border-zinc-700 dark:bg-zinc-800"
                 >
-                  <bdi className="max-w-[220px] truncate">{root}</bdi>
+                  <bdi dir="ltr" className="max-w-[220px] truncate text-start rtl:text-right">
+                    {root}
+                  </bdi>
                   <button
                     type="button"
                     onClick={() => props.onRemoveRoot(root)}
@@ -595,8 +632,11 @@ export function CompressWorkspace(props: CompressWorkspaceProps) {
                     : `${t.scanningProbing} (${scanProgress.probedCount}/${scanProgress.totalToProbe})`}
               </div>
               {scanProgress.currentPath && (
-                <div className="truncate font-mono text-[11px] text-slate-500 dark:text-zinc-400">
-                  <bdi>{scanProgress.currentPath}</bdi>
+                <div
+                  dir="ltr"
+                  className="truncate text-start font-mono text-[11px] text-slate-500 rtl:text-right dark:text-zinc-400"
+                >
+                  {scanProgress.currentPath}
                 </div>
               )}
             </div>
@@ -616,7 +656,7 @@ export function CompressWorkspace(props: CompressWorkspaceProps) {
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
           {/* Quality Profiles */}
           <div className="lg:col-span-7">
-            <div className="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-zinc-400">
+            <div className="mb-2 text-xs font-semibold text-slate-500 ltr:uppercase ltr:tracking-wider dark:border-zinc-800 dark:text-zinc-400">
               {t.qualityHeading}
             </div>
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -648,8 +688,18 @@ export function CompressWorkspace(props: CompressWorkspaceProps) {
                           {copy.desc}
                         </div>
                       </div>
-                      <div className="mt-2 inline-flex w-fit items-center rounded bg-white/80 px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-teal-700 dark:bg-zinc-900 dark:text-teal-300">
-                        {cardMatchLabel(id)} {t.visualMatchLabel}
+                      <div className="mt-2 inline-flex w-fit items-center gap-1 rounded bg-white/80 px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-teal-700 dark:bg-zinc-900 dark:text-teal-300">
+                        {settings.language === 'ar' ? (
+                          <>
+                            <span>{t.visualMatchLabel}</span>
+                            <Ltr>{cardMatchLabel(id)}</Ltr>
+                          </>
+                        ) : (
+                          <>
+                            <Ltr>{cardMatchLabel(id)}</Ltr>
+                            <span>{t.visualMatchLabel}</span>
+                          </>
+                        )}
                       </div>
                     </button>
                   );
@@ -775,7 +825,7 @@ export function CompressWorkspace(props: CompressWorkspaceProps) {
           {/* Speed Mode + Disposal Pill */}
           <div className="flex flex-col justify-between gap-3 lg:col-span-5">
             <div>
-              <div className="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-zinc-400">
+              <div className="mb-2 text-xs font-semibold text-slate-500 ltr:uppercase ltr:tracking-wider dark:text-zinc-400">
                 {t.speedHeading}
               </div>
               <div className="grid grid-cols-3 gap-2">
@@ -825,9 +875,15 @@ export function CompressWorkspace(props: CompressWorkspaceProps) {
                     type="button"
                     onClick={() => void handleChooseBackupFolder()}
                     title={settings.backupFolderPath ?? t.backupDefaultPath}
-                    className="truncate font-mono text-slate-600 hover:text-teal-700 dark:text-zinc-300 dark:hover:text-teal-400"
+                    className={`truncate text-slate-600 hover:text-teal-700 dark:text-zinc-300 dark:hover:text-teal-400 ${
+                      settings.backupFolderPath ? 'font-mono' : ''
+                    }`}
                   >
-                    <bdi>{settings.backupFolderPath ?? t.backupDefaultPath}</bdi>
+                    {settings.backupFolderPath ? (
+                      <Ltr>{settings.backupFolderPath}</Ltr>
+                    ) : (
+                      <span>{t.backupDefaultPath}</span>
+                    )}
                   </button>
                   <div className="flex shrink-0 items-center gap-2">
                     <button
@@ -869,7 +925,7 @@ export function CompressWorkspace(props: CompressWorkspaceProps) {
               <div className="mt-1 flex items-baseline gap-2">
                 <span className="text-xl font-semibold tabular-nums">{scanSummary.queuedCount}</span>
                 <span className="text-[11px] text-slate-400">
-                  <bdi>{formatBytes(scanSummary.totalQueuedBytes)}</bdi>
+                  <Ltr>{formatBytes(scanSummary.totalQueuedBytes)}</Ltr>
                 </span>
               </div>
               {scanSummary.skippedCount > 0 && (
@@ -882,24 +938,24 @@ export function CompressWorkspace(props: CompressWorkspaceProps) {
             <div className="rounded-xl border border-slate-200 bg-white p-3.5 dark:border-zinc-800 dark:bg-zinc-900">
               <div className="text-xs text-slate-500 dark:text-zinc-400">{t.estSpaceSaved}</div>
               <div className="mt-1 text-xl font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
-                <bdi>{formatBytes(scanSummary.totalEstimatedSavedBytes)}</bdi>
+                <Ltr>{formatBytes(scanSummary.totalEstimatedSavedBytes)}</Ltr>
               </div>
               <div className="mt-0.5 text-[11px] text-slate-400">
-                ~{scanSummary.totalEstimatedSavingsPct}%
+                <Ltr>~{scanSummary.totalEstimatedSavingsPct}%</Ltr>
               </div>
             </div>
 
             <div className="rounded-xl border border-slate-200 bg-white p-3.5 dark:border-zinc-800 dark:bg-zinc-900">
               <div className="text-xs text-slate-500 dark:text-zinc-400">{t.estTime}</div>
               <div className="mt-1 text-xl font-semibold tabular-nums">
-                {formatDuration(scanSummary.totalEstimatedDurationSec)}
+                {formatDuration(scanSummary.totalEstimatedDurationSec, settings.language)}
               </div>
             </div>
 
             <div className="rounded-xl border border-slate-200 bg-white p-3.5 dark:border-zinc-800 dark:bg-zinc-900">
               <div className="text-xs text-slate-500 dark:text-zinc-400">{t.visualMatchLabel}</div>
               <div className="mt-1 text-xl font-semibold tabular-nums text-teal-700 dark:text-teal-400">
-                ~{activeVisualMatchPct}%
+                <Ltr>~{activeVisualMatchPct}%</Ltr>
               </div>
               <div className="mt-0.5 text-[11px] text-slate-400">
                 {t.qualityProfiles[settings.qualityProfile].desc}
@@ -909,7 +965,7 @@ export function CompressWorkspace(props: CompressWorkspaceProps) {
             <div className="col-span-2 flex items-center lg:col-span-1">
               <button
                 type="button"
-                disabled={queuedItems.length === 0 || isScanning || isRunning}
+                disabled={queuedCount === 0 || isScanning || isRunning}
                 onClick={props.onStartCompression}
                 className="flex h-full min-h-[72px] w-full items-center justify-center gap-2 rounded-xl bg-teal-700 px-5 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-45 dark:bg-teal-600 dark:hover:bg-teal-500"
               >
@@ -920,7 +976,10 @@ export function CompressWorkspace(props: CompressWorkspaceProps) {
           </div>
 
           {previewError && (
-            <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300">
+            <div
+              dir="auto"
+              className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300"
+            >
               {previewError}
             </div>
           )}
@@ -940,7 +999,7 @@ export function CompressWorkspace(props: CompressWorkspaceProps) {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-zinc-800">
-                  {scanSummary.items.map((item) => {
+                  {visibleItems.map((item) => {
                     const canInclude =
                       item.status === 'SKIP_PROCESSED' || item.status === 'SKIP_CODEC';
                     return (
@@ -952,29 +1011,51 @@ export function CompressWorkspace(props: CompressWorkspaceProps) {
                           <div className="truncate font-medium" title={item.filePath}>
                             <bdi>{item.fileName}</bdi>
                           </div>
-                          <div className="truncate font-mono text-[11px] text-slate-400">
-                            <bdi>{item.relativePath}</bdi>
+                          <div
+                            dir="ltr"
+                            className="truncate text-start font-mono text-[11px] text-slate-400 rtl:text-right"
+                          >
+                            {item.relativePath}
                           </div>
                         </td>
                         <td className="whitespace-nowrap px-3 py-2.5 tabular-nums">
-                          <bdi>{formatBytes(item.sizeBytes)}</bdi>
+                          <Ltr>{formatBytes(item.sizeBytes)}</Ltr>
                         </td>
                         <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px] text-slate-600 dark:text-zinc-300">
-                          {item.probe
-                            ? `${item.probe.codec.toUpperCase()} · ${item.probe.width}×${item.probe.height}`
-                            : item.extension.replace('.', '').toUpperCase()}
+                          <Ltr>
+                            {item.probe
+                              ? `${item.probe.codec.toUpperCase()} · ${item.probe.width}×${item.probe.height}`
+                              : item.extension.replace('.', '').toUpperCase()}
+                          </Ltr>
                         </td>
                         <td className="whitespace-nowrap px-3 py-2.5">
                           <StatusBadge status={item.status} label={t.statuses[item.status]} />
                         </td>
                         <td className="whitespace-nowrap px-3 py-2.5 tabular-nums">
                           {item.estimate ? (
-                            <span className="font-medium text-emerald-700 dark:text-emerald-400">
-                              ~<bdi>{formatBytes(item.estimate.estimatedSavedBytes)}</bdi> (
-                              {item.estimate.estimatedSavingsPct}%)
-                            </span>
+                            item.estimate.likelyKeptOriginal ? (
+                              <span
+                                title={t.likelyKeptHint.replace(
+                                  '{min}',
+                                  String(effectiveMinSavings)
+                                )}
+                                className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400"
+                              >
+                                <Ltr>~{item.estimate.rawSavingsPct ?? 0}%</Ltr>
+                                <span className="text-[11px] opacity-80">
+                                  ({t.statuses.KEPT_ORIGINAL})
+                                </span>
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 font-medium text-emerald-700 dark:text-emerald-400">
+                                <Ltr>~{formatBytes(item.estimate.estimatedSavedBytes)}</Ltr>
+                                <Ltr>({item.estimate.estimatedSavingsPct}%)</Ltr>
+                              </span>
+                            )
                           ) : (
-                            <span className="text-slate-400">{item.reason ?? '—'}</span>
+                            <span dir="auto" className="text-slate-400">
+                              {item.reason ?? '—'}
+                            </span>
                           )}
                         </td>
                         <td className="whitespace-nowrap px-4 py-2.5 text-end">
@@ -1010,6 +1091,17 @@ export function CompressWorkspace(props: CompressWorkspaceProps) {
                 </tbody>
               </table>
             </div>
+            {remainingHiddenRows > 0 && (
+              <div className="border-t border-slate-200 bg-slate-50/70 px-4 py-2 text-center dark:border-zinc-800 dark:bg-zinc-950/60">
+                <button
+                  type="button"
+                  onClick={() => setVisibleRowLimit((prev) => prev + 300)}
+                  className="text-xs font-medium text-teal-700 hover:underline dark:text-teal-400"
+                >
+                  {t.showMoreRows.replace('{count}', String(remainingHiddenRows))}
+                </button>
+              </div>
+            )}
           </div>
         </>
       )}
@@ -1037,27 +1129,33 @@ export function CompressWorkspace(props: CompressWorkspaceProps) {
             <dl className="mt-4 space-y-2 text-xs">
               <div className="flex justify-between">
                 <dt className="text-slate-500 dark:text-zinc-400">{t.previewStartAt}</dt>
-                <dd className="font-mono">{formatDuration(previewResult.startSec)}</dd>
+                <dd className="font-mono">
+                  {formatDuration(previewResult.startSec, settings.language)}
+                </dd>
               </div>
               <div className="flex justify-between">
                 <dt className="text-slate-500 dark:text-zinc-400">{t.previewOrigClip}</dt>
                 <dd className="font-mono">
-                  <bdi>{formatBytes(previewResult.originalClipEstBytes)}</bdi>
+                  <Ltr>{formatBytes(previewResult.originalClipEstBytes)}</Ltr>
                 </dd>
               </div>
               <div className="flex justify-between">
                 <dt className="text-slate-500 dark:text-zinc-400">{t.previewNewClip}</dt>
                 <dd className="font-mono font-semibold text-emerald-600 dark:text-emerald-400">
-                  <bdi>{formatBytes(previewResult.previewBytes)}</bdi>
+                  <Ltr>{formatBytes(previewResult.previewBytes)}</Ltr>
                 </dd>
               </div>
               <div className="flex justify-between">
                 <dt className="text-slate-500 dark:text-zinc-400">{t.previewEstSavings}</dt>
-                <dd className="font-semibold">{previewResult.estimatedPct}%</dd>
+                <dd className="font-semibold">
+                  <Ltr>{previewResult.estimatedPct}%</Ltr>
+                </dd>
               </div>
               <div className="flex justify-between">
                 <dt className="text-slate-500 dark:text-zinc-400">{t.previewEncoder}</dt>
-                <dd className="font-mono">{previewResult.encoderUsed}</dd>
+                <dd className="font-mono">
+                  <Ltr>{previewResult.encoderUsed}</Ltr>
+                </dd>
               </div>
             </dl>
             <div className="mt-5 flex justify-end gap-2">

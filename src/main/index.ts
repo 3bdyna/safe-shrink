@@ -1,4 +1,4 @@
-import { BrowserWindow, app, dialog, ipcMain, shell } from 'electron';
+import { BrowserWindow, app, dialog, ipcMain, session, shell } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
@@ -14,16 +14,20 @@ import type {
   ScanSummary,
   ScannedFileItem
 } from '../shared/types';
-import { SafeShrinkDatabase } from './db/database';
+import { SafeShrinkDatabase, normalizeMediaPath } from './db/database';
 import {
   CompressionEngine,
   clearBackupsFromRoots,
   getBackupStatsForRoots
 } from './engine/compressor';
-import { cleanupPreviewTempDir, generateTenSecondPreview } from './engine/preview';
+import {
+  cleanupPreviewTempDir,
+  generateTenSecondPreview,
+  getPreviewTempDir
+} from './engine/preview';
 import { getBinaryPaths } from './ffmpeg/binaries';
 import { profileHardware, setCachedHardwareProfile } from './hardware/profiler';
-import { SafeScanner, listWindowsDrives } from './scanner/scanner';
+import { SafeScanner, isPathHardBlocked, listWindowsDrives } from './scanner/scanner';
 
 const isSmokeTest = process.argv.includes('--smoke-test');
 const isE2eTest = process.argv.includes('--e2e-test');
@@ -128,7 +132,20 @@ if (isSmokeTest) {
   let scanner: SafeScanner;
   let engine: CompressionEngine;
   let cachedHw: HardwareProfile | null = null;
+  let inFlightHwPromise: Promise<HardwareProfile> | null = null;
   let forceClosing = false;
+
+  const gotSingleInstanceLock = app.requestSingleInstanceLock();
+  if (!gotSingleInstanceLock) {
+    app.quit();
+  } else {
+    app.on('second-instance', () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.focus();
+      }
+    });
+  }
 
   const createMainWindow = (): BrowserWindow => {
     const win = new BrowserWindow({
@@ -147,8 +164,23 @@ if (isSmokeTest) {
       }
     });
 
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    win.webContents.on('will-navigate', (event, url) => {
+      const rendererUrl = process.env['ELECTRON_RENDERER_URL'];
+      if (!app.isPackaged && rendererUrl && url.startsWith(rendererUrl)) {
+        return;
+      }
+      event.preventDefault();
+    });
+
     win.once('ready-to-show', () => {
       win.show();
+    });
+
+    win.on('closed', () => {
+      if (mainWindow === win) {
+        mainWindow = null;
+      }
     });
 
     win.on('close', (e) => {
@@ -190,7 +222,23 @@ if (isSmokeTest) {
   };
 
   app.whenReady().then(async () => {
+    if (!gotSingleInstanceLock) return;
+
+    if (app.isPackaged) {
+      session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+        callback({
+          responseHeaders: {
+            ...details.responseHeaders,
+            'Content-Security-Policy': [
+              "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:"
+            ]
+          }
+        });
+      });
+    }
+
     db = new SafeShrinkDatabase();
+    db.recoverOrphanedRuns();
     scanner = new SafeScanner();
     engine = new CompressionEngine();
 
@@ -200,30 +248,40 @@ if (isSmokeTest) {
     }
 
     const ensureHardware = async (forceRefresh = false): Promise<HardwareProfile> => {
-      const isStale =
-        cachedHw !== null &&
-        (cachedHw.gpus.length === 0 || cachedHw.availableEncoders.length === 0);
+      // Only treat empty availableEncoders as stale (avoid infinite loop when WMI returns no GPU names)
+      const isStale = cachedHw !== null && cachedHw.availableEncoders.length === 0;
 
       if (cachedHw && !forceRefresh && !isStale) {
         return cachedHw;
       }
 
-      const hadCachedProfile = Boolean(db.getCachedHardwareProfile());
-      const fresh = await profileHardware(forceRefresh || isStale);
-      cachedHw = fresh;
-      db.saveCachedHardwareProfile(fresh);
-
-      // Auto-select max_cpu on very first run if no GPU encoder passed
-      const settings = db.getSettings();
-      if (
-        !hadCachedProfile &&
-        fresh.recommendedSpeedMode === 'max_cpu' &&
-        settings.speedMode !== 'max_cpu'
-      ) {
-        db.saveSettings({ ...settings, speedMode: 'max_cpu' });
+      if (inFlightHwPromise && !forceRefresh) {
+        return inFlightHwPromise;
       }
 
-      return fresh;
+      const task = (async () => {
+        const hadCachedProfile = Boolean(db.getCachedHardwareProfile());
+        const fresh = await profileHardware(forceRefresh || isStale);
+        cachedHw = fresh;
+        db.saveCachedHardwareProfile(fresh);
+
+        // Auto-select max_cpu on very first run if no GPU encoder passed
+        const settings = db.getSettings();
+        if (
+          !hadCachedProfile &&
+          fresh.recommendedSpeedMode === 'max_cpu' &&
+          settings.speedMode !== 'max_cpu'
+        ) {
+          db.saveSettings({ ...settings, speedMode: 'max_cpu' });
+        }
+
+        return fresh;
+      })().finally(() => {
+        inFlightHwPromise = null;
+      });
+
+      inFlightHwPromise = task;
+      return task;
     };
 
     // Broadcast compression progress to renderer
@@ -253,22 +311,50 @@ if (isSmokeTest) {
       'settings:update',
       async (_event, partial: Partial<AppSettings>): Promise<AppSettings> => {
         const current = db.getSettings();
+        const isRunning = engine.isRunning();
+        const safePartial: Partial<AppSettings> = isRunning
+          ? {
+              ...(partial.language !== undefined ? { language: partial.language } : {}),
+              ...(partial.theme !== undefined ? { theme: partial.theme } : {}),
+              ...(partial.quietMode !== undefined ? { quietMode: partial.quietMode } : {}),
+              ...(partial.preventSleep !== undefined ? { preventSleep: partial.preventSleep } : {}),
+              ...(partial.postJobAction !== undefined
+                ? { postJobAction: partial.postJobAction }
+                : {})
+            }
+          : partial;
+
+        const mergedCustom = {
+          ...current.customOptions,
+          ...(safePartial.customOptions ?? {})
+        };
+        mergedCustom.quality = Math.max(14, Math.min(40, Math.round(mergedCustom.quality)));
+        mergedCustom.minSavingsPercent = Math.max(
+          0,
+          Math.min(95, Math.round(mergedCustom.minSavingsPercent))
+        );
+
         const next: AppSettings = {
           ...current,
-          ...partial,
-          customOptions: {
-            ...current.customOptions,
-            ...(partial.customOptions ?? {})
-          }
+          ...safePartial,
+          minSavingsPercent: Math.max(
+            0,
+            Math.min(95, Math.round(safePartial.minSavingsPercent ?? current.minSavingsPercent))
+          ),
+          minFileSizeMb: Math.max(
+            0,
+            Math.min(10000, Math.round(safePartial.minFileSizeMb ?? current.minFileSizeMb))
+          ),
+          customOptions: mergedCustom
         };
         const saved = db.saveSettings(next);
         if (
-          engine.isRunning() &&
-          (partial.quietMode !== undefined || partial.postJobAction !== undefined)
+          isRunning &&
+          (safePartial.quietMode !== undefined || safePartial.postJobAction !== undefined)
         ) {
           engine.updateLiveControls({
-            quietMode: partial.quietMode,
-            postJobAction: partial.postJobAction
+            quietMode: safePartial.quietMode,
+            postJobAction: safePartial.postJobAction
           });
         }
         return saved;
@@ -287,7 +373,7 @@ if (isSmokeTest) {
     });
 
     ipcMain.handle('fs:pickFolders', async (): Promise<string[]> => {
-      if (!mainWindow) return [];
+      if (!mainWindow || mainWindow.isDestroyed()) return [];
       const res = await dialog.showOpenDialog(mainWindow, {
         properties: ['openDirectory', 'multiSelections']
       });
@@ -295,7 +381,7 @@ if (isSmokeTest) {
     });
 
     ipcMain.handle('fs:pickFiles', async (): Promise<string[]> => {
-      if (!mainWindow) return [];
+      if (!mainWindow || mainWindow.isDestroyed()) return [];
       const res = await dialog.showOpenDialog(mainWindow, {
         properties: ['openFile', 'multiSelections'],
         filters: [
@@ -310,7 +396,7 @@ if (isSmokeTest) {
     });
 
     ipcMain.handle('fs:pickLegacyFile', async (): Promise<string | null> => {
-      if (!mainWindow) return null;
+      if (!mainWindow || mainWindow.isDestroyed()) return null;
       const res = await dialog.showOpenDialog(mainWindow, {
         properties: ['openFile'],
         filters: [{ name: 'Text Logs', extensions: ['txt', 'log'] }]
@@ -319,7 +405,7 @@ if (isSmokeTest) {
     });
 
     ipcMain.handle('dialog:pickBackupFolder', async (): Promise<string | null> => {
-      if (!mainWindow) return null;
+      if (!mainWindow || mainWindow.isDestroyed()) return null;
       const res = await dialog.showOpenDialog(mainWindow, {
         properties: ['openDirectory', 'createDirectory']
       });
@@ -354,7 +440,7 @@ if (isSmokeTest) {
       async (_event, items: ScannedFileItem[], fileId: string): Promise<ScanSummary> => {
         const hw = await ensureHardware(false);
         const settings = db.getSettings();
-        return scanner.includeItem(items, fileId, settings, hw);
+        return scanner.includeItem(items, fileId, settings, hw, db);
       }
     );
 
@@ -365,17 +451,51 @@ if (isSmokeTest) {
     });
 
     ipcMain.handle('shell:openPath', async (_event, targetPath: string): Promise<string> => {
-      return shell.openPath(targetPath);
+      if (typeof targetPath !== 'string' || !targetPath.trim()) {
+        throw new Error('Invalid path');
+      }
+      const previewRoot = normalizeMediaPath(getPreviewTempDir());
+      const resolved = normalizeMediaPath(targetPath);
+      if (
+        !resolved.startsWith(`${previewRoot}${path.sep}`) ||
+        !resolved.endsWith('.mp4') ||
+        !fs.existsSync(targetPath)
+      ) {
+        throw new Error('Only generated SafeShrink preview MP4 files can be opened directly');
+      }
+      return shell.openPath(path.resolve(targetPath));
     });
 
     ipcMain.handle('shell:showInFolder', async (_event, targetPath: string): Promise<void> => {
-      shell.showItemInFolder(targetPath);
+      if (typeof targetPath !== 'string' || !targetPath.trim()) return;
+      if (targetPath.startsWith('\\\\')) return;
+      const resolved = path.resolve(targetPath);
+      if (!fs.existsSync(resolved)) return;
+      shell.showItemInFolder(resolved);
     });
 
     ipcMain.handle('compression:start', async (_event, items: ScannedFileItem[]): Promise<void> => {
+      if (engine.isRunning()) {
+        throw new Error('Compression batch is already running');
+      }
+      const binaries = getBinaryPaths();
+      if (!binaries.ffmpegExists || !binaries.ffprobeExists) {
+        throw new Error('FFmpeg or FFprobe executable not found');
+      }
+      const safeItems = (items ?? []).filter(
+        (item) => item && typeof item.filePath === 'string' && !isPathHardBlocked(item.filePath)
+      );
+      const queued = safeItems.filter((i) => i.status === 'QUEUED' && i.probe);
+      if (queued.length === 0) {
+        throw new Error('No queued videos to compress');
+      }
       const hw = await ensureHardware(false);
       const settings = db.getSettings();
-      void engine.runBatch({ items, settings, hardware: hw, db });
+      void engine
+        .runBatch({ items: safeItems, settings, hardware: hw, db })
+        .catch(() => {
+          // Errors inside runBatch are already emitted as state: 'error'
+        });
     });
 
     ipcMain.handle('compression:stopAfterCurrent', async (): Promise<void> => {
@@ -413,7 +533,7 @@ if (isSmokeTest) {
     );
 
     ipcMain.handle('history:exportCsv', async () => {
-      if (!mainWindow) return { canceled: true };
+      if (!mainWindow || mainWindow.isDestroyed()) return { canceled: true };
       const res = await dialog.showSaveDialog(mainWindow, {
         defaultPath: `safeshrink-history-${new Date().toISOString().slice(0, 10)}.csv`,
         filters: [{ name: 'CSV', extensions: ['csv'] }]
@@ -432,6 +552,10 @@ if (isSmokeTest) {
         if (!target || !fs.existsSync(target)) {
           throw new Error('Legacy completed.txt file not found');
         }
+        const stat = fs.statSync(target);
+        if (stat.size > 20 * 1024 * 1024) {
+          throw new Error('Legacy log file exceeds 20 MB limit');
+        }
         return db.importLegacyCompleted(target);
       }
     );
@@ -441,12 +565,15 @@ if (isSmokeTest) {
     });
 
     ipcMain.handle('backups:open', async (_event, rootPath?: string): Promise<void> => {
-      const custom = db.getSettings().backupFolderPath;
+      const custom = db.getSettings().backupFolderPath?.trim() || null;
       const stats = getBackupStatsForRoots(db, custom);
+      const allowedNorms = new Set(stats.backupRoots.map((r) => normalizeMediaPath(r)));
+      if (custom) allowedNorms.add(normalizeMediaPath(custom));
+
       const target = rootPath ?? custom ?? stats.backupRoots[0];
-      if (target && fs.existsSync(target)) {
-        await shell.openPath(target);
-      }
+      if (!target || !fs.existsSync(target)) return;
+      if (!allowedNorms.has(normalizeMediaPath(target))) return;
+      await shell.openPath(path.resolve(target));
     });
 
     ipcMain.handle('backups:clear', async () => {
@@ -456,11 +583,7 @@ if (isSmokeTest) {
     mainWindow = createMainWindow();
 
     // Pre-warm hardware profile in background if not cached or stale
-    if (
-      !cachedHw ||
-      cachedHw.gpus.length === 0 ||
-      cachedHw.availableEncoders.length === 0
-    ) {
+    if (!cachedHw || cachedHw.availableEncoders.length === 0) {
       void ensureHardware(false);
     }
 

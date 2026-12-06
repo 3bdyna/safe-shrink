@@ -73,6 +73,8 @@ export interface TranslationDictionary {
   colStatus: string;
   colEstSaved: string;
   colActions: string;
+  likelyKeptHint: string;
+  showMoreRows: string;
   includeBtn: string;
   preview10s: string;
   generatingPreview: string;
@@ -92,6 +94,8 @@ export interface TranslationDictionary {
   currentSpeed: string;
   calculatingEta: string;
   currentFileLabel: string;
+  currentFileEta: string;
+  fpsUnit: string;
   stopAfterCurrent: string;
   skipFile: string;
   stopImmediately: string;
@@ -107,6 +111,10 @@ export interface TranslationDictionary {
   runErrorTitle: string;
   backToQueue: string;
   countdownBanner: string;
+  postJobCountdown: {
+    sleep: string;
+    shutdown: string;
+  };
   cancelAction: string;
   summaryReplaced: string;
   summaryKept: string;
@@ -145,6 +153,7 @@ export interface TranslationDictionary {
   allowRetryBtn: string;
   retryAllowedToast: string;
   noHistoryRows: string;
+  loadMoreHistory: string;
 
   // Settings tab
   appearanceSection: string;
@@ -188,6 +197,7 @@ export interface TranslationDictionary {
   retesting: string;
   available: string;
   unavailable: string;
+  coresThreadsFmt: string;
 }
 
 const EN: TranslationDictionary = {
@@ -303,6 +313,8 @@ const EN: TranslationDictionary = {
   colStatus: 'Status',
   colEstSaved: 'Est. Saved',
   colActions: 'Actions',
+  likelyKeptHint: 'Below {min}% min — likely kept',
+  showMoreRows: 'Show {count} more files',
   includeBtn: 'Include',
   preview10s: '10s Preview',
   generatingPreview: 'Rendering...',
@@ -321,6 +333,8 @@ const EN: TranslationDictionary = {
   currentSpeed: 'Speed',
   calculatingEta: 'Calculating...',
   currentFileLabel: 'Current Video',
+  currentFileEta: 'left',
+  fpsUnit: 'fps',
   stopAfterCurrent: 'Stop After Current',
   skipFile: 'Skip',
   stopImmediately: 'Stop Now',
@@ -340,6 +354,10 @@ const EN: TranslationDictionary = {
   runErrorTitle: 'Ended With Error',
   backToQueue: 'Back to Queue',
   countdownBanner: 'PC will {action} in {sec}s.',
+  postJobCountdown: {
+    sleep: 'PC will sleep in {sec}s.',
+    shutdown: 'PC will shut down in {sec}s.'
+  },
   cancelAction: 'Cancel',
   summaryReplaced: 'Replaced',
   summaryKept: 'Kept Original',
@@ -392,6 +410,7 @@ const EN: TranslationDictionary = {
   allowRetryBtn: 'Allow Retry',
   retryAllowedToast: 'Retry enabled for {name}.',
   noHistoryRows: 'No history records found.',
+  loadMoreHistory: 'Load more ({shown} of {total})',
 
   appearanceSection: 'Language & Theme',
   languageLabel: 'Language',
@@ -433,7 +452,8 @@ const EN: TranslationDictionary = {
   retestHardware: 'Re-test',
   retesting: 'Testing...',
   available: 'Ready',
-  unavailable: 'Off'
+  unavailable: 'Off',
+  coresThreadsFmt: '{cores}C / {threads}T'
 };
 
 const AR: TranslationDictionary = {
@@ -463,7 +483,7 @@ const AR: TranslationDictionary = {
   scanningCloud: 'فحص الملفات السحابية...',
   scanningProbing: 'فحص الفيديوهات',
   cancelScan: 'إلغاء',
-  cleanedTempNotice: 'تم تنظيف {count} ملفاً مؤقتاً قديماً.',
+  cleanedTempNotice: 'تم تنظيف الملفات المؤقتة القديمة ({count}).',
 
   qualityHeading: 'الجودة',
   qualityProfiles: {
@@ -498,7 +518,7 @@ const AR: TranslationDictionary = {
   audioCopyOrAac: 'نسخ / AAC 160k',
   audioAac160: 'AAC 160k',
   audioAac128: 'AAC 128k',
-  customMinSavings: 'أقل توفير %',
+  customMinSavings: 'أقل توفير (%)',
 
   speedHeading: 'السرعة',
   speedModes: {
@@ -524,7 +544,7 @@ const AR: TranslationDictionary = {
     },
     backup_folder: {
       title: 'مجلد نسخ احتياطي',
-      desc: 'حفظ الأصل في مجلد نسخ'
+      desc: 'حفظ الأصل في مجلد نسخ احتياطي'
     },
     permanent_delete: {
       title: 'حذف نهائي',
@@ -540,7 +560,7 @@ const AR: TranslationDictionary = {
   filesReady: 'الملفات',
   estSpaceSaved: 'التوفير المتوقع',
   estTime: 'الوقت المتوقع',
-  skippedBadge: 'متجاوز',
+  skippedBadge: 'متخطّى',
   startCompression: 'بدء الضغط',
   emptyQueueHint: 'أضف مجلداً أو فيديوهات أو قرصاً لمعاينة التوفير المتوقع.',
   colFile: 'الملف',
@@ -549,24 +569,28 @@ const AR: TranslationDictionary = {
   colStatus: 'الحالة',
   colEstSaved: 'التوفير المتوقع',
   colActions: 'إجراءات',
+  likelyKeptHint: 'أقل من {min}% — سيُبقى الأصل غالباً',
+  showMoreRows: 'عرض {count} ملف إضافي',
   includeBtn: 'إدراج',
   preview10s: 'معاينة 10 ث',
   generatingPreview: 'جارٍ التجهيز...',
   previewModalTitle: 'معاينة 10 ثوانٍ',
   previewStartAt: 'تبدأ عند',
-  previewOrigClip: 'الأصل ~10 ث',
-  previewNewClip: 'المضغوط 10 ث',
+  previewOrigClip: 'الأصل (حوالي 10 ث)',
+  previewNewClip: 'المضغوط (10 ث)',
   previewEstSavings: 'التقليص',
   previewEncoder: 'المُرمّز',
   openInPlayer: 'فتح الفيديو',
   close: 'إغلاق',
 
-  liveSpaceSaved: 'الموفر حتى الآن',
+  liveSpaceSaved: 'المساحة الموفرة',
   overallProgress: 'التقدم',
   rollingEta: 'المتبقي',
   currentSpeed: 'السرعة',
   calculatingEta: 'جارٍ الحساب...',
   currentFileLabel: 'الفيديو الحالي',
+  currentFileEta: 'متبقي',
+  fpsUnit: 'إطار/ث',
   stopAfterCurrent: 'إيقاف بعد الحالي',
   skipFile: 'تخطي',
   stopImmediately: 'إيقاف فوري',
@@ -579,17 +603,21 @@ const AR: TranslationDictionary = {
   },
   preventLagLabel: 'منع بطء الجهاز (أبطأ)',
   preventLagTooltip: 'يقلل أولوية الضغط لتتمكن من التصفح أو اللعب بسلاسة',
-  pendingBackupsBadge: 'جاري نقل {count} نسخة احتياطية لقرص آخر...',
+  pendingBackupsBadge: 'جارٍ نقل النسخ الاحتياطية لقرص آخر ({count})...',
   batchLockedBanner: 'الدفعة قيد التشغيل — تُفتح إعدادات الحذف والفحص بعد الانتهاء.',
   runCompletedTitle: 'اكتمل الضغط',
   runStoppedTitle: 'تم الإيقاف بأمان',
   runErrorTitle: 'توقف بسبب خطأ',
   backToQueue: 'العودة للقائمة',
-  countdownBanner: 'سيقوم الجهاز بـ {action} خلال {sec} ثانية.',
+  countdownBanner: 'سيتم تنفيذ الإجراء خلال {sec} ثانية.',
+  postJobCountdown: {
+    sleep: 'سيدخل الجهاز في وضع السكون خلال {sec} ثانية.',
+    shutdown: 'سيتم إيقاف تشغيل الجهاز خلال {sec} ثانية.'
+  },
   cancelAction: 'إلغاء',
   summaryReplaced: 'تم الاستبدال',
   summaryKept: 'أُبقي الأصل',
-  summaryFailed: 'فشل / متجاوز',
+  summaryFailed: 'فشل / متخطّى',
 
   statuses: {
     QUEUED: 'جاهز',
@@ -616,13 +644,13 @@ const AR: TranslationDictionary = {
   filterAll: 'الكل',
   filterReplaced: 'المستبدلة',
   filterKept: 'أُبقي الأصل',
-  filterSkipped: 'المتجاوزة',
+  filterSkipped: 'المتخطّاة',
   filterFailed: 'الفاشلة',
   sortNewest: 'الأحدث',
   sortBiggest: 'الأكبر توفيراً',
   sortLargest: 'الأكبر حجماً',
   exportCsv: 'تصدير CSV',
-  exportedCsvToast: 'تم تصدير {count} سجل.',
+  exportedCsvToast: 'تم تصدير السجلات بنجاح ({count}).',
   openBackups: 'فتح النسخ',
   clearBackups: 'مسح النسخ',
   clearBackupsConfirm: 'حذف النسخ الاحتياطية ({size})؟ لا يمكن التراجع.',
@@ -636,8 +664,9 @@ const AR: TranslationDictionary = {
   colNotes: 'ملاحظات',
   showInFolder: 'المجلد',
   allowRetryBtn: 'السماح بالإعادة',
-  retryAllowedToast: 'تم تفعيل إعادة المحاولة لـ {name}.',
+  retryAllowedToast: 'تم تفعيل إعادة المحاولة للملف: \u2068{name}\u2069.',
   noHistoryRows: 'لا توجد سجلات.',
+  loadMoreHistory: 'عرض المزيد ({shown} من {total})',
 
   appearanceSection: 'اللغة والمظهر',
   languageLabel: 'اللغة',
@@ -659,7 +688,7 @@ const AR: TranslationDictionary = {
   minSizeDesc: 'تجاوز المقاطع الأصغر',
   includeHevcLabel: 'إعادة ضغط HEVC / AV1',
   includeHevcDesc: 'معطل افتراضياً',
-  reprocessLabel: 'إعادة فحص السجل',
+  reprocessLabel: 'إعادة معالجة الملفات المكتملة',
   reprocessDesc: 'السماح بإعادة ضغط الملفات المعالجة',
   preventSleepLabel: 'منع سكون الجهاز',
   preventSleepDesc: 'إبقاء الجهاز مستيقظاً أثناء الضغط',
@@ -669,7 +698,7 @@ const AR: TranslationDictionary = {
   legacyNotDetected: 'استيراد مسارات completed.txt لتجاوزها تلقائياً.',
   importDetectedBtn: 'استيراد السجل المكتشف',
   browseLegacyBtn: 'استعراض...',
-  legacyResultMsg: 'تم استيراد {imported} جديد ({skipped} موجود، الإجمالي {total}).',
+  legacyResultMsg: 'تم استيراد {imported} مسار جديد ({skipped} موجود مسبقاً، الإجمالي {total}).',
 
   hardwareSection: 'تشخيص العتاد',
   cpuLabel: 'المعالج',
@@ -679,7 +708,8 @@ const AR: TranslationDictionary = {
   retestHardware: 'إعادة الفحص',
   retesting: 'جارٍ الفحص...',
   available: 'جاهز',
-  unavailable: 'غير متاح'
+  unavailable: 'غير متاح',
+  coresThreadsFmt: '{cores} نواة / {threads} مسار'
 };
 
 export function getTranslations(lang: AppLanguage): TranslationDictionary {

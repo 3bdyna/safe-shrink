@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type { AppSettings, HardwareProfile, PreviewResult } from '../../shared/types';
+import { isGpuEncoder, selectEncoderForSettings } from '../../shared/presets';
+import type { AppSettings, HardwareProfile, MediaProbeInfo, PreviewResult } from '../../shared/types';
 import { getBinaryPaths } from '../ffmpeg/binaries';
 import { buildFfmpegArgs } from './ffmpegArgs';
 import { probeMediaFile } from './verifier';
@@ -29,7 +30,8 @@ export function cleanupPreviewTempDir(): void {
 export async function generateTenSecondPreview(
   filePath: string,
   settings: AppSettings,
-  hardware: HardwareProfile
+  hardware: HardwareProfile,
+  cachedProbe?: MediaProbeInfo
 ): Promise<PreviewResult> {
   const binaries = getBinaryPaths();
   if (!binaries.ffmpegExists || !binaries.ffprobeExists) {
@@ -37,7 +39,7 @@ export async function generateTenSecondPreview(
   }
 
   const stat = fs.statSync(filePath);
-  const probe = await probeMediaFile(binaries.ffprobe, filePath);
+  const probe = cachedProbe ?? (await probeMediaFile(binaries.ffprobe, filePath));
   if (!probe) {
     throw new Error('Could not probe source video for preview');
   }
@@ -47,6 +49,22 @@ export async function generateTenSecondPreview(
 
   const outDir = getPreviewTempDir();
   fs.mkdirSync(outDir, { recursive: true });
+
+  // Clean up previous preview clips so temp folder doesn't grow unbounded
+  try {
+    for (const existing of fs.readdirSync(outDir)) {
+      if (existing.startsWith('preview-') && existing.endsWith('.mp4')) {
+        try {
+          fs.unlinkSync(path.join(outDir, existing));
+        } catch {
+          // ignore if currently open in player
+        }
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+
   const hash = crypto
     .createHash('sha1')
     .update(`${filePath}:${Date.now()}`)
@@ -54,13 +72,10 @@ export async function generateTenSecondPreview(
     .slice(0, 10);
   const previewPath = path.join(outDir, `preview-${hash}.mp4`);
 
-  const isGpu =
-    settings.speedMode !== 'max_cpu' &&
-    hardware.availableEncoders.some(
-      (e) => e.endsWith('_nvenc') || e.endsWith('_qsv') || e.endsWith('_amf')
-    );
+  const selectedEncoder = selectEncoderForSettings(settings, hardware.availableEncoders);
+  const isGpu = isGpuEncoder(selectedEncoder);
 
-  const attempt = async (useHwDecode: boolean): Promise<string> => {
+  const attempt = async (useHwDecode: boolean, compatibilityFallback: boolean): Promise<string> => {
     const { args, encoder } = buildFfmpegArgs({
       inputPath: filePath,
       outputPath: previewPath,
@@ -69,6 +84,7 @@ export async function generateTenSecondPreview(
       availableEncoders: hardware.availableEncoders,
       logicalCores: hardware.logicalCores,
       useHwDecode,
+      compatibilityFallback,
       seekStartSec: startSec,
       clipDurationSec,
       includeProgressPipe: false
@@ -83,10 +99,14 @@ export async function generateTenSecondPreview(
   };
 
   let encoderUsed: string;
-  try {
-    encoderUsed = await attempt(isGpu);
-  } catch {
-    encoderUsed = await attempt(false);
+  if (isGpu) {
+    try {
+      encoderUsed = await attempt(true, false);
+    } catch {
+      encoderUsed = await attempt(false, true);
+    }
+  } else {
+    encoderUsed = await attempt(false, false);
   }
 
   const previewStat = fs.statSync(previewPath);
